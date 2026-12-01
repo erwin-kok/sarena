@@ -148,7 +148,7 @@ mod tests {
     use ipnet::{Ipv4Net, Ipv6Net};
 
     use super::*;
-    use crate::IpamError;
+    use crate::ipam::IpamError;
 
     fn cidr(s: &str) -> IpNet {
         s.parse().unwrap()

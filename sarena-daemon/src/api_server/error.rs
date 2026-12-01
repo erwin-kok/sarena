@@ -8,7 +8,6 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use http::{StatusCode, header};
-use sarena_services::{DaemonError, EndpointError, IpamError};
 use serde::Serialize;
 
 #[derive(Debug, Clone, Copy, Serialize)]
@@ -102,43 +101,6 @@ impl IntoResponse for ApiError {
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(body))
             .expect("valid error response")
-    }
-}
-
-impl From<IpamError> for ApiError {
-    fn from(err: IpamError) -> Self {
-        let message = err.to_string();
-        match err {
-            IpamError::ExcludedError(..)
-            | IpamError::PoolRequiredForAllocate(..)
-            | IpamError::PoolRequiredForRelease(..)
-            | IpamError::AlreadyAllocated
-            | IpamError::NotInRange { .. } => ApiError::bad_request(message),
-
-            IpamError::PoolDeterminationUnavailable(_) => ApiError::not_implemented(message),
-
-            IpamError::Ipv4Disabled
-            | IpamError::Ipv6Disabled
-            | IpamError::RangeFull
-            | IpamError::MismatchedNetwork => ApiError::internal(message),
-        }
-    }
-}
-
-impl From<DaemonError> for ApiError {
-    fn from(err: DaemonError) -> Self {
-        match err {}
-    }
-}
-
-impl From<EndpointError> for ApiError {
-    fn from(err: EndpointError) -> Self {
-        let message = err.to_string();
-        match err {
-            EndpointError::GenericError(_) | EndpointError::DataPlaneError(_) => {
-                ApiError::internal(message)
-            }
-        }
     }
 }
 

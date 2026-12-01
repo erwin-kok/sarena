@@ -2827,6 +2827,7 @@ name = "sarena-daemon"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "axum",
  "clap",
  "clap-markdown-generator",
@@ -2838,16 +2839,17 @@ dependencies = [
  "kube",
  "metrics",
  "metrics-exporter-prometheus",
+ "rand",
  "sarena-api-types-v1",
  "sarena-data-plane",
  "sarena-infra",
  "sarena-kubernetes",
- "sarena-services",
  "sarena-utils",
  "semver",
  "serde",
  "serde_json",
  "serde_yaml",
+ "thiserror",
  "tokio",
  "tokio-util",
  "tower",
@@ -2905,6 +2907,7 @@ version = "0.1.0"
 dependencies = [
  "aya-ebpf",
  "aya-log-ebpf",
+ "bitflags",
  "network-types",
  "num-traits",
  "sarena-ebpf-common",
@@ -2978,21 +2981,6 @@ dependencies = [
  "thiserror",
  "tokio",
  "tokio-util",
- "tracing",
-]
-
-[[package]]
-name = "sarena-services"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "ipnet",
- "rand",
- "sarena-api-types-v1",
- "sarena-data-plane",
- "sarena-utils",
- "thiserror",
- "tokio",
  "tracing",
 ]
 

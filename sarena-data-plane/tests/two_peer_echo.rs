@@ -43,8 +43,8 @@ async fn two_peer_udp_echo_through_loader() {
         .await
         .expect("load_global_maps");
 
-    let mut provisioner = NetlinkNetworkProvisioner;
-    provisioner
+    let mut network_provisioner = NetlinkNetworkProvisioner;
+    network_provisioner
         .enable_ip_forwarding(false)
         .await
         .expect("enable_ip_forwarding");
@@ -57,7 +57,7 @@ async fn two_peer_udp_echo_through_loader() {
 
     let peer1_ip = Ipv4Addr::new(192, 168, 1, 10);
     let (mut host1, _) = create_endpoint(
-        &mut provisioner,
+        &mut network_provisioner,
         &loader_handle,
         "111",
         "host1",
@@ -73,7 +73,7 @@ async fn two_peer_udp_echo_through_loader() {
 
     let peer2_ip = Ipv4Addr::new(192, 168, 2, 20);
     let (mut host2, _) = create_endpoint(
-        &mut provisioner,
+        &mut network_provisioner,
         &loader_handle,
         "222",
         "host2",
@@ -123,7 +123,7 @@ async fn two_peer_udp_echo_through_loader() {
 }
 
 async fn create_endpoint(
-    provisioner: &mut NetlinkNetworkProvisioner,
+    network_provisioner: &mut NetlinkNetworkProvisioner,
     loader_handle: &DefaultDataplaneLoader,
     container_id: &str,
     if_name: &str,
@@ -135,7 +135,7 @@ async fn create_endpoint(
     let tmp_peer_ifname = format!("tmp{container_id}");
     let host_mac = MacAddress::generate_rand();
     let lxc_mac = MacAddress::generate_rand();
-    let pair = provisioner
+    let pair = network_provisioner
         .create_veth(VethSpec {
             host_ifname: lxc_ifname.clone(),
             peer_ifname: tmp_peer_ifname,

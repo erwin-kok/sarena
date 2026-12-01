@@ -15,11 +15,11 @@ workspace = true
 sarena-api-types-v1 = { path = "../sarena-api-types/v1" }
 sarena-data-plane = { path = "../sarena-data-plane" }
 sarena-infra = { path = "../sarena-infra" }
-sarena-services = { path = "../sarena-services" }
 sarena-kubernetes = { path = "../sarena-kubernetes" }
 sarena-utils = { path = "../sarena-utils" }
 
 anyhow = { workspace = true }
+async-trait = { workspace = true }
 axum = { workspace = true }
 clap = { workspace = true }
 clap-markdown-generator = { workspace = true }
@@ -31,10 +31,12 @@ ipnet = { workspace = true }
 kube = { workspace = true }
 metrics = { workspace = true }
 metrics-exporter-prometheus = { workspace = true }
+rand = { workspace = true }
 semver = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 serde_yaml = { workspace = true }
+thiserror = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "net", "signal", "time"] }
 tokio-util = { workspace = true }
 tower = { workspace = true }

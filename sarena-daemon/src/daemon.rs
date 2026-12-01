@@ -1,24 +1,20 @@
 use std::sync::Arc;
 
-use sarena_services::{DaemonService, EndpointService, IpamService};
+use sarena_data_plane::EndpointManager;
+
+use crate::ipam::DefaultIpamService;
 
 #[derive(Clone)]
 pub struct Daemon {
-    pub ipam: Arc<dyn IpamService>,
-    pub endpoint: Arc<dyn EndpointService>,
-    pub daemon: Arc<dyn DaemonService>,
+    pub ipam: Arc<DefaultIpamService>,
+    pub endpoint_manager: Arc<EndpointManager>,
 }
 
 impl Daemon {
-    pub fn new(
-        ipam: Arc<dyn IpamService>,
-        endpoint: Arc<dyn EndpointService>,
-        daemon: Arc<dyn DaemonService>,
-    ) -> Self {
+    pub fn new(ipam: DefaultIpamService, endpoint_manager: EndpointManager) -> Self {
         Self {
-            ipam,
-            endpoint,
-            daemon,
+            ipam: Arc::new(ipam),
+            endpoint_manager: Arc::new(endpoint_manager),
         }
     }
 }

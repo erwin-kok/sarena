@@ -1,7 +1,3 @@
-use std::{collections::HashMap, net::IpAddr};
-
-use async_trait::async_trait;
-use sarena_api_types_v1::ipam::IpamAllocateResponse;
 use thiserror::Error;
 
 mod bitmap;
@@ -52,21 +48,3 @@ pub enum IpamError {
 }
 
 pub type Res<T> = Result<T, IpamError>;
-
-#[async_trait]
-pub trait IpamService: Send + Sync {
-    async fn allocate(
-        &self,
-        family: Option<String>,
-        owner: Option<String>,
-        pool: Option<String>,
-        expiration: bool,
-    ) -> Res<IpamAllocateResponse>;
-
-    async fn allocate_ip(&self, ip: IpAddr, owner: Option<String>, pool: Option<String>)
-    -> Res<()>;
-
-    async fn release(&self, ip: IpAddr, pool: Option<String>) -> Res<()>;
-
-    async fn dump(&self) -> Res<(HashMap<String, String>, HashMap<String, String>, String)>;
-}

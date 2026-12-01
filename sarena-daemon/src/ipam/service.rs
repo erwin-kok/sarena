@@ -1,11 +1,10 @@
 use std::{collections::HashMap, net::IpAddr, sync::RwLock};
 
-use async_trait::async_trait;
 use ipnet::IpNet;
 use sarena_api_types_v1::ipam::{ContainerAddressing, HostAddressing, IpamAllocateResponse};
 use tracing::info;
 
-use crate::ipam::{IpamError, IpamService, POOL_DEFAULT, Res, host_scope::HostScopeAllocator};
+use crate::ipam::{IpamError, POOL_DEFAULT, Res, host_scope::HostScopeAllocator};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AllocationResult {
@@ -90,9 +89,20 @@ pub struct DefaultIpamService {
     gateway_ip: IpAddr,
 }
 
-#[async_trait]
-impl IpamService for DefaultIpamService {
-    async fn allocate(
+impl DefaultIpamService {
+    pub fn new(gateway_ip: IpAddr, ipv4: Option<IpNet>, ipv6: Option<IpNet>) -> Self {
+        Self {
+            state: RwLock::new(State {
+                ipv4_allocator: ipv4.map(HostScopeAllocator::new),
+                ipv6_allocator: ipv6.map(HostScopeAllocator::new),
+                owner: HashMap::new(),
+                excluded_ips: HashMap::new(),
+            }),
+            gateway_ip,
+        }
+    }
+
+    pub fn allocate(
         &self,
         family: Option<String>,
         owner: Option<String>,
@@ -129,24 +139,64 @@ impl IpamService for DefaultIpamService {
         Ok(response)
     }
 
-    async fn allocate_ip(
+    pub fn allocate_ip(
         &self,
         ip: IpAddr,
         owner: Option<String>,
         pool: Option<String>,
-    ) -> Res<()> {
+    ) -> Res<AllocationResult> {
         let owner = owner.unwrap_or_default();
         let pool = pool.unwrap_or_else(|| POOL_DEFAULT.to_string());
-        self.allocate_ip(ip, &owner, &pool)?;
-        Ok(())
+        if pool.is_empty() {
+            return Err(IpamError::PoolRequiredForAllocate(
+                ip.to_string(),
+                owner.clone(),
+            ));
+        }
+
+        let mut state = self.state.write().expect("ipam state lock poisoned");
+
+        let key = format!("{pool}:{ip}");
+        if let Some(owned_by) = state.excluded_ips.get(&key).cloned() {
+            return Err(IpamError::ExcludedError(ip.to_string(), owned_by));
+        }
+
+        let ip = match ip {
+            IpAddr::V4(_) => {
+                let allocator = state
+                    .ipv4_allocator
+                    .as_ref()
+                    .ok_or(IpamError::Ipv4Disabled)?;
+                allocator.allocate(ip)?
+            }
+            IpAddr::V6(_) => {
+                let allocator = state
+                    .ipv6_allocator
+                    .as_ref()
+                    .ok_or(IpamError::Ipv6Disabled)?;
+                allocator.allocate(ip)?
+            }
+        };
+
+        info!(
+            "allocated specific ip: {ip}, owner: {owner}, pool: {:?}",
+            &POOL_DEFAULT
+        );
+
+        state.register_ip_owner(ip, &owner, &pool);
+
+        Ok(AllocationResult {
+            ip,
+            ip_pool_name: POOL_DEFAULT.to_string(),
+        })
     }
 
-    async fn release(&self, ip: IpAddr, pool: Option<String>) -> Res<()> {
+    pub fn release(&self, ip: IpAddr, pool: Option<String>) -> Res<()> {
         let pool = pool.unwrap_or_else(|| POOL_DEFAULT.to_string());
         self.release_ip(ip, &pool)
     }
 
-    async fn dump(&self) -> Res<(HashMap<String, String>, HashMap<String, String>, String)> {
+    pub fn dump(&self) -> Res<(HashMap<String, String>, HashMap<String, String>, String)> {
         let mut allocv4 = HashMap::new();
         let mut allocv6 = HashMap::new();
         let mut st4 = String::new();
@@ -193,70 +243,11 @@ impl IpamService for DefaultIpamService {
 
         Ok((allocv4, allocv6, status))
     }
-}
-
-impl DefaultIpamService {
-    pub fn new(gateway_ip: IpAddr, ipv4: Option<IpNet>, ipv6: Option<IpNet>) -> Self {
-        Self {
-            state: RwLock::new(State {
-                ipv4_allocator: ipv4.map(HostScopeAllocator::new),
-                ipv6_allocator: ipv6.map(HostScopeAllocator::new),
-                owner: HashMap::new(),
-                excluded_ips: HashMap::new(),
-            }),
-            gateway_ip,
-        }
-    }
 
     pub fn exclude_ip(&self, ip: IpAddr, owner: &str, pool: &str) {
         let key = format!("{pool}:{ip}");
         let mut state = self.state.write().expect("ipam state lock poisoned");
         state.excluded_ips.insert(key, owner.to_string());
-    }
-
-    fn allocate_ip(&self, ip: IpAddr, owner: &str, pool: &str) -> Res<AllocationResult> {
-        if pool.is_empty() {
-            return Err(IpamError::PoolRequiredForAllocate(
-                ip.to_string(),
-                owner.to_string(),
-            ));
-        }
-
-        let mut state = self.state.write().expect("ipam state lock poisoned");
-
-        let key = format!("{pool}:{ip}");
-        if let Some(owned_by) = state.excluded_ips.get(&key).cloned() {
-            return Err(IpamError::ExcludedError(ip.to_string(), owned_by));
-        }
-
-        let ip = match ip {
-            IpAddr::V4(_) => {
-                let allocator = state
-                    .ipv4_allocator
-                    .as_ref()
-                    .ok_or(IpamError::Ipv4Disabled)?;
-                allocator.allocate(ip)?
-            }
-            IpAddr::V6(_) => {
-                let allocator = state
-                    .ipv6_allocator
-                    .as_ref()
-                    .ok_or(IpamError::Ipv6Disabled)?;
-                allocator.allocate(ip)?
-            }
-        };
-
-        info!(
-            "allocated specific ip: {ip}, owner: {owner}, pool: {:?}",
-            &POOL_DEFAULT
-        );
-
-        state.register_ip_owner(ip, owner, pool);
-
-        Ok(AllocationResult {
-            ip,
-            ip_pool_name: POOL_DEFAULT.to_string(),
-        })
     }
 
     fn allocate_next(
@@ -361,6 +352,12 @@ mod tests {
 
     use super::*;
 
+    const OWNER_A: &str = "pod-a";
+    const OWNER_B: &str = "pod-b";
+    const OWNER_PRE: &str = "pod-pre";
+    const OWNER_RESERVED: &str = "reserved-owner";
+    const POOL_CUSTOM: &str = "custom-pool";
+
     fn cidr(s: &str) -> IpNet {
         s.parse().unwrap()
     }
@@ -391,32 +388,32 @@ mod tests {
     async fn state_register_then_get_ip_owner() {
         let mut state = state_with_ipv4("10.0.0.0/29");
         let ip: IpAddr = "10.0.0.1".parse().unwrap();
-        state.register_ip_owner(ip, "pod-a", "default");
-        assert_eq!(state.get_ip_owner("10.0.0.1", "default"), "pod-a");
+        state.register_ip_owner(ip, OWNER_A, POOL_DEFAULT);
+        assert_eq!(state.get_ip_owner("10.0.0.1", POOL_DEFAULT), OWNER_A);
     }
 
     #[tokio::test]
     async fn state_get_ip_owner_unregistered_is_empty() {
         let state = state_with_ipv4("10.0.0.0/29");
-        assert_eq!(state.get_ip_owner("10.0.0.1", "default"), "");
+        assert_eq!(state.get_ip_owner("10.0.0.1", POOL_DEFAULT), "");
     }
 
     #[tokio::test]
     async fn state_release_ip_owner_removes_entry_and_returns_previous_owner() {
         let mut state = state_with_ipv4("10.0.0.0/29");
         let ip: IpAddr = "10.0.0.1".parse().unwrap();
-        state.register_ip_owner(ip, "pod-a", "default");
+        state.register_ip_owner(ip, OWNER_A, POOL_DEFAULT);
 
-        assert_eq!(state.release_ip_owner(ip, "default"), "pod-a");
-        assert_eq!(state.get_ip_owner("10.0.0.1", "default"), "");
-        assert!(!state.owner.contains_key("default"));
+        assert_eq!(state.release_ip_owner(ip, POOL_DEFAULT), OWNER_A);
+        assert_eq!(state.get_ip_owner("10.0.0.1", POOL_DEFAULT), "");
+        assert!(!state.owner.contains_key(POOL_DEFAULT));
     }
 
     #[tokio::test]
     async fn state_release_ip_owner_unregistered_returns_empty_and_does_not_panic() {
         let mut state = state_with_ipv4("10.0.0.0/29");
         let ip: IpAddr = "10.0.0.1".parse().unwrap();
-        assert_eq!(state.release_ip_owner(ip, "default"), "");
+        assert_eq!(state.release_ip_owner(ip, POOL_DEFAULT), "");
     }
 
     #[tokio::test]
@@ -424,23 +421,23 @@ mod tests {
         let mut state = state_with_ipv4("10.0.0.0/29");
         let a: IpAddr = "10.0.0.1".parse().unwrap();
         let b: IpAddr = "10.0.0.2".parse().unwrap();
-        state.register_ip_owner(a, "pod-a", "default");
-        state.register_ip_owner(b, "pod-b", "default");
+        state.register_ip_owner(a, OWNER_A, POOL_DEFAULT);
+        state.register_ip_owner(b, OWNER_B, POOL_DEFAULT);
 
-        state.release_ip_owner(a, "default");
-        assert!(state.owner.contains_key("default"));
-        assert_eq!(state.get_ip_owner("10.0.0.2", "default"), "pod-b");
+        state.release_ip_owner(a, POOL_DEFAULT);
+        assert!(state.owner.contains_key(POOL_DEFAULT));
+        assert_eq!(state.get_ip_owner("10.0.0.2", POOL_DEFAULT), OWNER_B);
     }
 
     #[tokio::test]
     async fn state_release_ip_locked_returns_disabled_error_when_family_unconfigured() {
         let mut state = state_none();
         assert_eq!(
-            state.release_ip_locked("10.0.0.1".parse().unwrap(), "default"),
+            state.release_ip_locked("10.0.0.1".parse().unwrap(), POOL_DEFAULT),
             Err(IpamError::Ipv4Disabled)
         );
         assert_eq!(
-            state.release_ip_locked("fd00::1".parse().unwrap(), "default"),
+            state.release_ip_locked("fd00::1".parse().unwrap(), POOL_DEFAULT),
             Err(IpamError::Ipv6Disabled)
         );
     }
@@ -450,11 +447,11 @@ mod tests {
         let mut state = state_with_ipv4("10.0.0.0/29");
         let ip: IpAddr = "10.0.0.1".parse().unwrap();
         state.ipv4_allocator.as_ref().unwrap().allocate(ip).unwrap();
-        state.register_ip_owner(ip, "pod-a", "default");
+        state.register_ip_owner(ip, OWNER_A, POOL_DEFAULT);
 
-        state.release_ip_locked(ip, "default").unwrap();
+        state.release_ip_locked(ip, POOL_DEFAULT).unwrap();
 
-        assert_eq!(state.get_ip_owner("10.0.0.1", "default"), "");
+        assert_eq!(state.get_ip_owner("10.0.0.1", POOL_DEFAULT), "");
         state.ipv4_allocator.as_ref().unwrap().allocate(ip).unwrap();
     }
 
@@ -463,11 +460,21 @@ mod tests {
         let svc = DefaultIpamService::new(gateway_ip(), Some(cidr("10.0.0.0/29")), None);
         let ip: IpAddr = "10.0.0.1".parse().unwrap();
 
-        let result = svc.allocate_ip(ip, "pod-a", "default").unwrap();
+        let result = svc
+            .allocate_ip(
+                ip,
+                Some(OWNER_A.to_string()),
+                Some(POOL_DEFAULT.to_string()),
+            )
+            .unwrap();
         assert_eq!(result.ip, ip);
         assert_eq!(result.ip_pool_name, POOL_DEFAULT);
         assert_eq!(
-            svc.allocate_ip(ip, "pod-b", "default"),
+            svc.allocate_ip(
+                ip,
+                Some(OWNER_B.to_string()),
+                Some(POOL_DEFAULT.to_string())
+            ),
             Err(IpamError::AlreadyAllocated)
         );
     }
@@ -477,10 +484,10 @@ mod tests {
         let svc = DefaultIpamService::new(gateway_ip(), Some(cidr("10.0.0.0/29")), None);
         let ip: IpAddr = "10.0.0.1".parse().unwrap();
         assert_eq!(
-            svc.allocate_ip(ip, "pod-a", ""),
+            svc.allocate_ip(ip, Some(OWNER_A.to_string()), Some(String::new())),
             Err(IpamError::PoolRequiredForAllocate(
                 ip.to_string(),
-                "pod-a".to_string()
+                OWNER_A.to_string()
             ))
         );
     }
@@ -490,7 +497,11 @@ mod tests {
         let svc = DefaultIpamService::new(gateway_ip(), None, Some(cidr("fd00::/125")));
         let ip: IpAddr = "10.0.0.1".parse().unwrap();
         assert_eq!(
-            svc.allocate_ip(ip, "pod-a", "default"),
+            svc.allocate_ip(
+                ip,
+                Some(OWNER_A.to_string()),
+                Some(POOL_DEFAULT.to_string())
+            ),
             Err(IpamError::Ipv4Disabled)
         );
     }
@@ -500,7 +511,11 @@ mod tests {
         let svc = DefaultIpamService::new(gateway_ip(), Some(cidr("10.0.0.0/29")), None);
         let ip: IpAddr = "fd00::1".parse().unwrap();
         assert_eq!(
-            svc.allocate_ip(ip, "pod-a", "default"),
+            svc.allocate_ip(
+                ip,
+                Some(OWNER_A.to_string()),
+                Some(POOL_DEFAULT.to_string())
+            ),
             Err(IpamError::Ipv6Disabled)
         );
     }
@@ -509,13 +524,17 @@ mod tests {
     async fn allocate_ip_excluded_ip_is_rejected() {
         let svc = DefaultIpamService::new(gateway_ip(), Some(cidr("10.0.0.0/29")), None);
         let ip: IpAddr = "10.0.0.1".parse().unwrap();
-        svc.exclude_ip(ip, "reserved-owner", "default");
+        svc.exclude_ip(ip, OWNER_RESERVED, POOL_DEFAULT);
 
         assert_eq!(
-            svc.allocate_ip(ip, "pod-a", "default"),
+            svc.allocate_ip(
+                ip,
+                Some(OWNER_A.to_string()),
+                Some(POOL_DEFAULT.to_string())
+            ),
             Err(IpamError::ExcludedError(
                 ip.to_string(),
-                "reserved-owner".to_string()
+                OWNER_RESERVED.to_string()
             ))
         );
     }
@@ -527,7 +546,7 @@ mod tests {
             Some(cidr("10.0.0.0/29")),
             Some(cidr("fd00::/125")),
         );
-        let (v4, v6) = svc.allocate_next(None, "pod-a", "default").unwrap();
+        let (v4, v6) = svc.allocate_next(None, OWNER_A, POOL_DEFAULT).unwrap();
         assert!(v4.is_some());
         assert!(v6.is_some());
     }
@@ -540,7 +559,7 @@ mod tests {
             Some(cidr("fd00::/125")),
         );
         let (v4, v6) = svc
-            .allocate_next(Some(Family::Ipv4), "pod-a", "default")
+            .allocate_next(Some(Family::Ipv4), OWNER_A, POOL_DEFAULT)
             .unwrap();
         assert!(v4.is_some());
         assert!(v6.is_none());
@@ -554,7 +573,7 @@ mod tests {
             Some(cidr("fd00::/125")),
         );
         let (v4, v6) = svc
-            .allocate_next(Some(Family::Ipv6), "pod-a", "default")
+            .allocate_next(Some(Family::Ipv6), OWNER_A, POOL_DEFAULT)
             .unwrap();
         assert!(v4.is_none());
         assert!(v6.is_some());
@@ -564,7 +583,7 @@ mod tests {
     async fn allocate_next_silently_skips_explicitly_requested_but_unconfigured_family() {
         let svc = DefaultIpamService::new(gateway_ip(), None, Some(cidr("fd00::/125")));
         assert_eq!(
-            svc.allocate_next(Some(Family::Ipv4), "pod-a", "default"),
+            svc.allocate_next(Some(Family::Ipv4), OWNER_A, POOL_DEFAULT),
             Ok((None, None))
         );
     }
@@ -572,7 +591,7 @@ mod tests {
     #[tokio::test]
     async fn allocate_next_silently_skips_unconfigured_family_when_none_requested() {
         let svc = DefaultIpamService::new(gateway_ip(), Some(cidr("10.0.0.0/29")), None);
-        let (v4, v6) = svc.allocate_next(None, "pod-a", "default").unwrap();
+        let (v4, v6) = svc.allocate_next(None, OWNER_A, POOL_DEFAULT).unwrap();
         assert!(v4.is_some());
         assert!(v6.is_none());
     }
@@ -584,13 +603,17 @@ mod tests {
             Some(cidr("10.0.0.1/32")),
             Some(cidr("fd00::/125")),
         );
-        svc.allocate_ip("10.0.0.1".parse().unwrap(), "pod-pre", "default")
-            .unwrap();
+        svc.allocate_ip(
+            "10.0.0.1".parse().unwrap(),
+            Some(OWNER_PRE.to_string()),
+            Some(POOL_DEFAULT.to_string()),
+        )
+        .unwrap();
 
-        let result = svc.allocate_next(None, "pod-a", "default");
+        let result = svc.allocate_next(None, OWNER_A, POOL_DEFAULT);
         assert_eq!(result, Err(IpamError::RangeFull));
 
-        let (allocv4, allocv6, _status) = svc.dump().await.unwrap();
+        let (allocv4, allocv6, _status) = svc.dump().unwrap();
         assert_eq!(allocv4.len(), 1); // only the pre-allocated address
         assert!(allocv6.is_empty()); // the transient ipv6 allocation was rolled back
     }
@@ -598,13 +621,13 @@ mod tests {
     #[tokio::test]
     async fn allocate_next_skips_excluded_ip_and_consumes_it() {
         let svc = DefaultIpamService::new(gateway_ip(), Some(cidr("10.0.0.0/30")), None); // usable: .1, .2
-        svc.exclude_ip("10.0.0.1".parse().unwrap(), "reserved", "default");
+        svc.exclude_ip("10.0.0.1".parse().unwrap(), OWNER_RESERVED, POOL_DEFAULT);
         let (v4, _) = svc
-            .allocate_next(Some(Family::Ipv4), "pod-a", "default")
+            .allocate_next(Some(Family::Ipv4), OWNER_A, POOL_DEFAULT)
             .unwrap();
         assert_eq!(v4.unwrap().ip, "10.0.0.2".parse::<IpAddr>().unwrap());
         assert_eq!(
-            svc.allocate_next(Some(Family::Ipv4), "pod-b", "default"),
+            svc.allocate_next(Some(Family::Ipv4), OWNER_B, POOL_DEFAULT),
             Err(IpamError::RangeFull)
         );
     }
@@ -623,27 +646,43 @@ mod tests {
     async fn release_ip_frees_capacity_and_clears_owner() {
         let svc = DefaultIpamService::new(gateway_ip(), Some(cidr("10.0.0.0/29")), None);
         let ip: IpAddr = "10.0.0.1".parse().unwrap();
-        svc.allocate_ip(ip, "pod-a", "default").unwrap();
-        svc.release_ip(ip, "default").unwrap();
-        let (allocv4, _, _) = svc.dump().await.unwrap();
+        svc.allocate_ip(
+            ip,
+            Some(OWNER_A.to_string()),
+            Some(POOL_DEFAULT.to_string()),
+        )
+        .unwrap();
+        svc.release_ip(ip, POOL_DEFAULT).unwrap();
+        let (allocv4, _, _) = svc.dump().unwrap();
         assert!(allocv4.is_empty());
-        svc.allocate_ip(ip, "pod-b", "default").unwrap();
+        svc.allocate_ip(
+            ip,
+            Some(OWNER_B.to_string()),
+            Some(POOL_DEFAULT.to_string()),
+        )
+        .unwrap();
     }
 
     #[tokio::test]
     async fn release_ip_disabled_family() {
         let svc = DefaultIpamService::new(gateway_ip(), None, None);
         let ip: IpAddr = "10.0.0.1".parse().unwrap();
-        assert_eq!(svc.release_ip(ip, "default"), Err(IpamError::Ipv4Disabled));
+        assert_eq!(
+            svc.release_ip(ip, POOL_DEFAULT),
+            Err(IpamError::Ipv4Disabled)
+        );
 
         let ip6: IpAddr = "fd00::1".parse().unwrap();
-        assert_eq!(svc.release_ip(ip6, "default"), Err(IpamError::Ipv6Disabled));
+        assert_eq!(
+            svc.release_ip(ip6, POOL_DEFAULT),
+            Err(IpamError::Ipv6Disabled)
+        );
     }
 
     #[tokio::test]
     async fn dump_reports_dead_branch_status_when_nothing_configured() {
         let svc = DefaultIpamService::new(gateway_ip(), None, None);
-        let (allocv4, allocv6, status) = svc.dump().await.unwrap();
+        let (allocv4, allocv6, status) = svc.dump().unwrap();
         assert!(allocv4.is_empty());
         assert!(allocv6.is_empty());
         assert_eq!(status, ", ");
@@ -653,10 +692,15 @@ mod tests {
     async fn dump_reports_allocated_ip_with_owner_under_default_pool() {
         let svc = DefaultIpamService::new(gateway_ip(), Some(cidr("10.0.0.0/29")), None);
         let ip: IpAddr = "10.0.0.1".parse().unwrap();
-        svc.allocate_ip(ip, "pod-a", "default").unwrap();
+        svc.allocate_ip(
+            ip,
+            Some(OWNER_A.to_string()),
+            Some(POOL_DEFAULT.to_string()),
+        )
+        .unwrap();
 
-        let (allocv4, allocv6, status) = svc.dump().await.unwrap();
-        assert_eq!(allocv4.get("10.0.0.1"), Some(&"pod-a".to_string()));
+        let (allocv4, allocv6, status) = svc.dump().unwrap();
+        assert_eq!(allocv4.get("10.0.0.1"), Some(&OWNER_A.to_string()));
         assert!(allocv6.is_empty());
         assert_eq!(status, "IPv4: 1/6 allocated from 10.0.0.0/29, ");
     }
@@ -665,9 +709,10 @@ mod tests {
     async fn dump_owner_lookup_misses_for_non_default_pool_with_hostscope_allocator() {
         let svc = DefaultIpamService::new(gateway_ip(), Some(cidr("10.0.0.0/29")), None);
         let ip: IpAddr = "10.0.0.1".parse().unwrap();
-        svc.allocate_ip(ip, "pod-a", "custom-pool").unwrap();
+        svc.allocate_ip(ip, Some(OWNER_A.to_string()), Some(POOL_CUSTOM.to_string()))
+            .unwrap();
 
-        let (allocv4, _, _) = svc.dump().await.unwrap();
+        let (allocv4, _, _) = svc.dump().unwrap();
         assert_eq!(allocv4.get("10.0.0.1"), Some(&String::new()));
     }
 }

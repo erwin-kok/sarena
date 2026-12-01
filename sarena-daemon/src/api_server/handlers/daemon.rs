@@ -1,5 +1,8 @@
+use std::env::consts;
+
 use axum::{Json, Router, extract::State, routing::get};
 use sarena_api_types_v1::daemon;
+use sarena_utils::version;
 
 use crate::{
     api_server::error::{ApiResult, ApiStatus, Res},
@@ -14,20 +17,30 @@ pub fn routes() -> Router<Daemon> {
 }
 
 pub async fn get_config(
-    State(state): State<Daemon>,
+    State(_daemon): State<Daemon>,
 ) -> ApiResult<daemon::DaemonConfigurationResponse> {
-    let response = state.daemon.config().await?;
+    let response = daemon::DaemonConfigurationResponse {
+        device_mtu: 1500,
+        route_mtu: 1500,
+    };
     Ok(Json(response))
 }
 
-pub async fn get_health(State(state): State<Daemon>) -> Res<ApiStatus> {
-    state.daemon.health().await?;
+pub async fn get_health(State(_daemon): State<Daemon>) -> Res<ApiStatus> {
     Ok(ApiStatus::Ok)
 }
 
 pub async fn get_debuginfo(
-    State(state): State<Daemon>,
+    State(_daemon): State<Daemon>,
 ) -> ApiResult<daemon::DaemonDebugInfoResponse> {
-    let response = state.daemon.debuginfo().await?;
+    let response = daemon::DaemonDebugInfoResponse {
+        version: daemon::SarenaVersion {
+            version: version::VERSION.to_owned(),
+            git_hash: version::GIT_HASH.to_owned(),
+            build_date: version::BUILD_DATE.to_owned(),
+            os: consts::OS.to_owned(),
+            arch: consts::ARCH.to_owned(),
+        },
+    };
     Ok(Json(response))
 }

@@ -9,7 +9,10 @@ use http::HeaderMap;
 use sarena_api_types_v1::ipam;
 use serde::Deserialize;
 
-use crate::{api_server::error::{ApiError, ApiResult, ApiStatus, Res}, daemon::Daemon};
+use crate::{
+    api_server::error::{ApiError, ApiResult, ApiStatus, Res},
+    daemon::Daemon,
+};
 
 #[derive(Debug, Deserialize)]
 pub struct IpamQuery {
@@ -39,7 +42,7 @@ pub async fn allocate(
     let response = state
         .ipam
         .allocate(query.family, query.owner, query.pool, expiration)
-        .await?;
+        .map_err(|e| ApiError::bad_request(e.to_string()))?;
     Ok(Json(response))
 }
 
@@ -51,7 +54,10 @@ pub async fn allocate_ip(
     let ip: IpAddr = ip
         .parse()
         .map_err(|_| ApiError::bad_request(format!("Invalid IP address: {ip}")))?;
-    state.ipam.allocate_ip(ip, query.owner, query.pool).await?;
+    state
+        .ipam
+        .allocate_ip(ip, query.owner, query.pool)
+        .map_err(|e| ApiError::bad_request(e.to_string()))?;
     Ok(ApiStatus::Ok)
 }
 
@@ -63,13 +69,19 @@ pub async fn release_ip(
     let ip: IpAddr = ip
         .parse()
         .map_err(|_| ApiError::bad_request(format!("Invalid IP address: {ip}")))?;
-    state.ipam.release(ip, query.pool).await?;
+    state
+        .ipam
+        .release(ip, query.pool)
+        .map_err(|e| ApiError::bad_request(e.to_string()))?;
     Ok(ApiStatus::NoContent)
 }
 
 pub async fn dump(
     State(state): State<Daemon>,
 ) -> ApiResult<(HashMap<String, String>, HashMap<String, String>, String)> {
-    let response = state.ipam.dump().await?;
+    let response = state
+        .ipam
+        .dump()
+        .map_err(|e| ApiError::bad_request(e.to_string()))?;
     Ok(Json(response))
 }

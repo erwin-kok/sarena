@@ -4,7 +4,6 @@ use std::{
     io::IsTerminal as _,
     net::{IpAddr, Ipv4Addr},
     path::PathBuf,
-    sync::Arc,
     time::Duration,
 };
 
@@ -17,7 +16,6 @@ use sarena_data_plane::{
 };
 use sarena_infra::{NetlinkNetworkProvisioner, NetworkProvisioner};
 use sarena_kubernetes::client::ClientOptions;
-use sarena_services::{DefaultDaemonService, DefaultEndpointService, DefaultIpamService};
 use sarena_utils::{TracingConfig, logging, version};
 use semver::{Version, VersionReq};
 use tokio::time::MissedTickBehavior;
@@ -29,6 +27,7 @@ use crate::{
     cli::Cli,
     config::{Config, load_config},
     daemon::Daemon,
+    ipam::DefaultIpamService,
     metrics::BootstrapStatistics,
     node::LocalNode,
     shutdown::{DaemonTasks, spawn_signal_handler, wait_for_shutdown},
@@ -149,16 +148,13 @@ pub async fn start_daemon(cli: Cli) -> anyhow::Result<()> {
         to_clean.len()
     );
 
-    let ipam = Arc::new(DefaultIpamService::new(
+    let ipam = DefaultIpamService::new(
         data_plane_config.gateway_ip,
         data_plane_config.ipam_ipv4_subnet,
         data_plane_config.ipam_ipv6_subnet,
-    ));
-    let endpoint: Arc<DefaultEndpointService> =
-        Arc::new(DefaultEndpointService::new(endpoint_manager));
-    let daemon = Arc::new(DefaultDaemonService::new());
+    );
 
-    let daemon = Daemon::new(ipam, endpoint, daemon);
+    let daemon = Daemon::new(ipam, endpoint_manager);
 
     let mut tasks = DaemonTasks::new();
     spawn_metrics_upkeep(&mut tasks, &shutdown, prometheus_handle.clone());
