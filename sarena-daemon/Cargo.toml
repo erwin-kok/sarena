@@ -1,5 +1,6 @@
 [package]
 name = "sarena-daemon"
+keywords = ["Rust", "CNI", "eBPF", "dataplane"]
 
 edition.workspace = true
 license.workspace = true

@@ -69,7 +69,6 @@ edition = "2024"
 license = "MIT OR Apache-2.0"
 readme = "README.md"
 repository = "https://github.com/erwin-kok/sarena"
-keywords = ["Rust", "CNI", "eBPF", "dataplane"]
 version = "0.1.0"
 
 [workspace.dependencies]
@@ -78,7 +77,6 @@ async-trait = "0.1.89"
 axum = { version = "0.8", features = ["json"] }
 axum-server = { version = "0.9", features = ["tls-rustls-no-provider"] }
 aya = { git = "https://github.com/erwin-kok/aya", branch = "development", default-features = false }
-aya-build = { git = "https://github.com/erwin-kok/aya", branch = "development", default-features = false }
 aya-ebpf = { git = "https://github.com/erwin-kok/aya", branch = "development", default-features = false }
 aya-log = { git = "https://github.com/erwin-kok/aya", branch = "development", default-features = false }
 aya-log-ebpf = { git = "https://github.com/erwin-kok/aya", branch = "development", default-features = false }
@@ -106,7 +104,6 @@ network-types = { version = "0.2", default-features = false }
 nix = { version = "0.32", features = ["poll"] }
 metrics = "0.25"
 metrics-exporter-prometheus = { version = "0.19", default-features = false }
-num-derive = { version = "0.5", default-features = false }
 num-traits = { version = "0.2", default-features = false }
 proc-macro2 = { version = "1", default-features = false }
 quote = { version = "1", default-features = false }
@@ -135,7 +132,6 @@ tracing-subscriber = { version = "0.3", default-features = false }
 url = { version = "2" }
 uuid = { version = "1", features = ["v4"] }
 which = { version = "8" }
-wiremock = "0.6"
 
 [workspace.lints.clippy]
 all = "warn"

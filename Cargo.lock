@@ -2904,7 +2904,6 @@ dependencies = [
  "aya-ebpf",
  "network-types",
  "thiserror",
- "which",
 ]
 
 [[package]]
@@ -2940,7 +2939,6 @@ dependencies = [
  "sarena-shared",
  "sarena-shared-test",
  "serde",
- "which",
 ]
 
 [[package]]

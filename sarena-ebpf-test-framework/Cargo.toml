@@ -17,6 +17,3 @@ sarena-shared-test = { path = "../sarena-shared-test", default-features = false 
 aya-ebpf = { workspace = true }
 network-types = { workspace = true }
 serde = { workspace = true }
-
-[build-dependencies]
-which = { workspace = true }
