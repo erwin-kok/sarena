@@ -17,7 +17,7 @@ use sarena_data_plane::{
 };
 use sarena_infra::{NetlinkNetworkProvisioner, NetworkProvisioner};
 use sarena_kubernetes::client::ClientOptions;
-use sarena_services::{AppState, DefaultDaemonService, DefaultEndpointService, DefaultIpamService};
+use sarena_services::{DefaultDaemonService, DefaultEndpointService, DefaultIpamService};
 use sarena_utils::{TracingConfig, logging, version};
 use semver::{Version, VersionReq};
 use tokio::time::MissedTickBehavior;
@@ -25,8 +25,10 @@ use tokio_util::sync::CancellationToken;
 use tracing::info;
 
 use crate::{
+    api_server::ApiServer,
     cli::Cli,
     config::{Config, load_config},
+    daemon::Daemon,
     metrics::BootstrapStatistics,
     node::LocalNode,
     shutdown::{DaemonTasks, spawn_signal_handler, wait_for_shutdown},
@@ -147,7 +149,16 @@ pub async fn start_daemon(cli: Cli) -> anyhow::Result<()> {
         to_clean.len()
     );
 
-    let state = setup_services(data_plane_config, endpoint_manager);
+    let ipam = Arc::new(DefaultIpamService::new(
+        data_plane_config.gateway_ip,
+        data_plane_config.ipam_ipv4_subnet,
+        data_plane_config.ipam_ipv6_subnet,
+    ));
+    let endpoint: Arc<DefaultEndpointService> =
+        Arc::new(DefaultEndpointService::new(endpoint_manager));
+    let daemon = Arc::new(DefaultDaemonService::new());
+
+    let daemon = Daemon::new(ipam, endpoint, daemon);
 
     let mut tasks = DaemonTasks::new();
     spawn_metrics_upkeep(&mut tasks, &shutdown, prometheus_handle.clone());
@@ -155,7 +166,7 @@ pub async fn start_daemon(cli: Cli) -> anyhow::Result<()> {
         &mut tasks,
         &shutdown,
         config.socket_path.clone(),
-        state,
+        daemon,
         prometheus_handle,
     );
     if let Some(k8s_client) = k8s_client {
@@ -192,13 +203,13 @@ fn spawn_api_server(
     tasks: &mut DaemonTasks,
     shutdown: &CancellationToken,
     socket_path: PathBuf,
-    state: AppState,
+    daemon: Daemon,
     prometheus_handle: PrometheusHandle,
 ) {
     let token = shutdown.child_token();
     tasks.spawn("API server", async move {
-        sarena_api_server::ApiServer::new()
-            .start(&socket_path, TCP_PORT, state, prometheus_handle, token)
+        ApiServer::new()
+            .start(&socket_path, TCP_PORT, daemon, prometheus_handle, token)
             .await
     });
 }
@@ -282,19 +293,6 @@ async fn run_metrics_upkeep(prometheus_handle: PrometheusHandle, shutdown: Cance
             _ = interval.tick() => prometheus_handle.run_upkeep(),
         }
     }
-}
-
-fn setup_services(config: DataPlaneConfig, endpoint_manager: EndpointManager) -> AppState {
-    let ipam = Arc::new(DefaultIpamService::new(
-        config.gateway_ip,
-        config.ipam_ipv4_subnet,
-        config.ipam_ipv6_subnet,
-    ));
-    let endpoint: Arc<DefaultEndpointService> =
-        Arc::new(DefaultEndpointService::new(endpoint_manager));
-    let daemon = Arc::new(DefaultDaemonService::new());
-
-    AppState::new(ipam, endpoint, daemon)
 }
 
 pub fn print_banner() {

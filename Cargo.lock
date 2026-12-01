@@ -2769,28 +2769,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "sarena-api-server"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "axum",
- "http",
- "hyper",
- "hyper-util",
- "metrics-exporter-prometheus",
- "sarena-api-types-v1",
- "sarena-services",
- "serde",
- "serde_json",
- "tokio",
- "tokio-util",
- "tower",
- "tower-http",
- "tracing",
- "uuid",
-]
-
-[[package]]
 name = "sarena-api-types-v1"
 version = "0.1.0"
 dependencies = [
@@ -2849,14 +2827,17 @@ name = "sarena-daemon"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "axum",
  "clap",
  "clap-markdown-generator",
  "config",
+ "http",
+ "hyper",
+ "hyper-util",
  "ipnet",
  "kube",
  "metrics",
  "metrics-exporter-prometheus",
- "sarena-api-server",
  "sarena-api-types-v1",
  "sarena-data-plane",
  "sarena-infra",
@@ -2869,7 +2850,10 @@ dependencies = [
  "serde_yaml",
  "tokio",
  "tokio-util",
+ "tower",
+ "tower-http",
  "tracing",
+ "uuid",
 ]
 
 [[package]]
@@ -2921,7 +2905,6 @@ version = "0.1.0"
 dependencies = [
  "aya-ebpf",
  "aya-log-ebpf",
- "bitflags",
  "network-types",
  "num-traits",
  "sarena-ebpf-common",

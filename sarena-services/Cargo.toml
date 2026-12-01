@@ -14,7 +14,7 @@ workspace = true
 test-util = []
 
 [dependencies]
-sarena-api-types-v1 = { path = "../sarena-api/types/v1" }
+sarena-api-types-v1 = { path = "../sarena-api-types/v1" }
 sarena-data-plane = { path = "../sarena-data-plane" }
 sarena-utils = { path = "../sarena-utils" }
 

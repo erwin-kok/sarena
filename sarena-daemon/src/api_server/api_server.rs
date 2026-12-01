@@ -11,7 +11,6 @@ use http::{HeaderName, HeaderValue};
 use hyper::{body::Incoming, server::conn::http1};
 use hyper_util::rt::TokioIo;
 use metrics_exporter_prometheus::PrometheusHandle;
-use sarena_services::AppState;
 use tokio::net::{TcpListener, UnixListener};
 use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
@@ -19,7 +18,10 @@ use tower_http::trace::{MakeSpan, TraceLayer};
 use tracing::info;
 use uuid::Uuid;
 
-use crate::{handlers, unix_stream::UnixStreamCompat};
+use crate::{
+    api_server::{handlers, unix_stream::UnixStreamCompat},
+    daemon::Daemon,
+};
 
 const X_REQUEST_ID: HeaderName = HeaderName::from_static("x-request-id");
 
@@ -40,11 +42,11 @@ impl ApiServer {
         &self,
         socket_path: &Path,
         tcp_port: u16,
-        state: AppState,
+        daemon: Daemon,
         prometheus_handle: PrometheusHandle,
         shutdown: CancellationToken,
     ) -> anyhow::Result<()> {
-        let router = build_router(state, prometheus_handle);
+        let router = build_router(daemon, prometheus_handle);
 
         tokio::try_join!(
             unix_listener(socket_path, router.clone(), shutdown.child_token()),
@@ -190,7 +192,7 @@ where
     }
 }
 
-fn build_router(state: AppState, prometheus_handle: PrometheusHandle) -> Router {
+fn build_router(daemon: Daemon, prometheus_handle: PrometheusHandle) -> Router {
     Router::new()
         .nest(
             sarena_api_types_v1::DEFAULT_BASE_PATH,
@@ -201,7 +203,7 @@ fn build_router(state: AppState, prometheus_handle: PrometheusHandle) -> Router 
         )
         .layer(TraceLayer::new_for_http().make_span_with(HttpRequestSpan))
         .layer(middleware::from_fn(request_id_middleware))
-        .with_state(state)
+        .with_state(daemon)
         .merge(handlers::metrics::routes(prometheus_handle))
 }
 

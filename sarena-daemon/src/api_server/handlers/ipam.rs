@@ -7,10 +7,9 @@ use axum::{
 };
 use http::HeaderMap;
 use sarena_api_types_v1::ipam;
-use sarena_services::AppState;
 use serde::Deserialize;
 
-use crate::error::{ApiError, ApiResult, ApiStatus, Res};
+use crate::{api_server::error::{ApiError, ApiResult, ApiStatus, Res}, daemon::Daemon};
 
 #[derive(Debug, Deserialize)]
 pub struct IpamQuery {
@@ -19,7 +18,7 @@ pub struct IpamQuery {
     pool: Option<String>,
 }
 
-pub fn routes() -> Router<AppState> {
+pub fn routes() -> Router<Daemon> {
     Router::new()
         .route("/", put(allocate))
         .route("/{ip}", put(allocate_ip))
@@ -28,7 +27,7 @@ pub fn routes() -> Router<AppState> {
 }
 
 pub async fn allocate(
-    State(state): State<AppState>,
+    State(state): State<Daemon>,
     Query(query): Query<IpamQuery>,
     headers: HeaderMap,
 ) -> ApiResult<ipam::IpamAllocateResponse> {
@@ -45,7 +44,7 @@ pub async fn allocate(
 }
 
 pub async fn allocate_ip(
-    State(state): State<AppState>,
+    State(state): State<Daemon>,
     Path(ip): Path<String>,
     Query(query): Query<IpamQuery>,
 ) -> Res<ApiStatus> {
@@ -57,7 +56,7 @@ pub async fn allocate_ip(
 }
 
 pub async fn release_ip(
-    State(state): State<AppState>,
+    State(state): State<Daemon>,
     Path(ip): Path<String>,
     Query(query): Query<IpamQuery>,
 ) -> Res<ApiStatus> {
@@ -69,7 +68,7 @@ pub async fn release_ip(
 }
 
 pub async fn dump(
-    State(state): State<AppState>,
+    State(state): State<Daemon>,
 ) -> ApiResult<(HashMap<String, String>, HashMap<String, String>, String)> {
     let response = state.ipam.dump().await?;
     Ok(Json(response))

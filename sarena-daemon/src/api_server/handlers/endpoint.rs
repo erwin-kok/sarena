@@ -4,11 +4,13 @@ use axum::{
     routing::{delete, get, put},
 };
 use sarena_api_types_v1::endpoint;
-use sarena_services::AppState;
 
-use crate::error::{ApiResult, ApiStatus, Res};
+use crate::{
+    api_server::error::{ApiResult, ApiStatus, Res},
+    daemon::Daemon,
+};
 
-pub fn routes() -> Router<AppState> {
+pub fn routes() -> Router<Daemon> {
     Router::new()
         .route("/{attachment_id}", put(create_endpoint))
         .route("/{attachment_id}", delete(delete_endpoint))
@@ -16,7 +18,7 @@ pub fn routes() -> Router<AppState> {
 }
 
 pub async fn create_endpoint(
-    State(state): State<AppState>,
+    State(state): State<Daemon>,
     AxumPath(attachment_id): AxumPath<String>,
     Json(ep): Json<endpoint::EndpointCreateRequest>,
 ) -> ApiResult<endpoint::EndpointCreateResponse> {
@@ -25,7 +27,7 @@ pub async fn create_endpoint(
 }
 
 pub async fn delete_endpoint(
-    State(state): State<AppState>,
+    State(state): State<Daemon>,
     AxumPath(attachment_id): AxumPath<String>,
 ) -> Res<ApiStatus> {
     state.endpoint.delete(attachment_id).await?;
@@ -33,7 +35,7 @@ pub async fn delete_endpoint(
 }
 
 pub async fn endpoint_health(
-    State(state): State<AppState>,
+    State(state): State<Daemon>,
     AxumPath(attachment_id): AxumPath<String>,
 ) -> ApiResult<endpoint::EndpointHealthResponse> {
     let response = state.endpoint.health(attachment_id).await?;
