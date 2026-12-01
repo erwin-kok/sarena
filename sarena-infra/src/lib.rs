@@ -91,6 +91,10 @@ pub trait NetworkProvisioner {
     async fn get_link(&self, name: &str) -> Res<Self::LinkType>;
     /// Look up a link by name inside namespace `ns`.
     async fn get_link_in_ns(&self, ns: &Netns, name: &str) -> Res<Self::LinkType>;
+    /// The routes the kernel would use to reach `ip` from the default
+    /// namespace (`ip route get <ip>`), each with its `device` set to the
+    /// name of the outgoing link. Fails when `ip` is unreachable.
+    async fn route_get(&self, ip: IpAddr) -> Res<Vec<Route>>;
     /// List all links visible in the default namespace.
     async fn list_links(&self) -> Res<Vec<Self::LinkType>>;
     /// List all links visible inside namespace `ns`.
@@ -174,6 +178,48 @@ pub trait NetworkProvisioner {
             IpAddr::V4(_) => unreachable!("addresses are filtered to IPv6"),
         }
     }
+
+    /// The node's local addresses of `family`: every address that is neither
+    /// link-local, loopback nor one of [`Self::excluded_ips`], plus the
+    /// link-local addresses of `host_ifname` (when that link exists).
+    ///
+    /// A link whose addresses can't be read (e.g. because it was deleted
+    /// after being listed) is skipped.
+    async fn local_addresses(&self, family: AddressFamily, host_ifname: &str) -> Res<Vec<IpAddr>> {
+        let excluded = self.excluded_ips().await?;
+
+        let mut addresses = Vec::new();
+        for link in self.list_links().await? {
+            match link.addresses(Some(family)).await {
+                Ok(addrs) => addresses.extend(
+                    addrs
+                        .into_iter()
+                        .filter(|scoped| scoped.scope != AddressScope::LINK)
+                        .map(|scoped| scoped.addr.ip)
+                        .filter(|ip| !ip.is_loopback() && !excluded.contains(ip)),
+                ),
+                Err(err) => debug!(
+                    ifname = link.ifname(),
+                    %err,
+                    "skipping link whose addresses can't be listed"
+                ),
+            }
+        }
+
+        match self.get_link(host_ifname).await {
+            Ok(host) => addresses.extend(
+                host.addresses(Some(family))
+                    .await?
+                    .into_iter()
+                    .filter(|scoped| scoped.scope == AddressScope::LINK)
+                    .map(|scoped| scoped.addr.ip),
+            ),
+            Err(InfraError::LinkNotFound(_)) => {}
+            Err(err) => return Err(err),
+        }
+
+        Ok(addresses)
+    }
 }
 
 #[allow(async_fn_in_trait)]
@@ -182,6 +228,8 @@ pub trait Link {
     fn ifname(&self) -> &str;
     /// This link's kernel interface index.
     fn ifindex(&self) -> u32;
+    /// This link's MTU, when known.
+    fn mtu(&self) -> Option<u32>;
     /// This link's hardware (MAC) address.
     fn mac(&self) -> MacAddress;
     /// Whether this link's operational state (`IFLA_OPERSTATE`) is `UP`, i.e.
@@ -224,6 +272,26 @@ pub trait Link {
     async fn add_gateway(&mut self, gateway: Ipv4Addr) -> Res<()>;
     /// Add (replacing any existing matching entry) `route` via this link.
     async fn add_route(&mut self, route: &Route) -> Res<()>;
+    /// Installs `route` via this link, replacing an existing route to the
+    /// same prefix. Unlike [`Self::add_route`], `route.scope`,
+    /// `route.proto` and `route.kind` are used as given (a local route
+    /// without an explicit scope gets host scope).
+    ///
+    /// A route with a nexthop (`prefix via nexthop`) first gets the direct
+    /// route to that nexthop (`nexthop dev <link>`) installed, so the
+    /// nexthop is reachable. As the kernel may not have that direct route
+    /// available right away, installing `route` is retried a few times; when
+    /// it still fails, the direct route to the nexthop is removed again.
+    async fn upsert_route(&mut self, route: &Route) -> Res<()>;
+    /// Removes the route to `route.prefix` via this link, in `route.table`.
+    /// Only for IPv4, `route.scope` must match too. Fails when there is no
+    /// such route.
+    async fn delete_route(&mut self, route: &Route) -> Res<()>;
+    /// The installed route via this link with the prefix, nexthop and scope
+    /// of `route` (the scope as [`Self::upsert_route`] would install it), in
+    /// `route.table` (the main table when `None`). `None` when there is no
+    /// such route.
+    async fn lookup_route(&self, route: &Route) -> Res<Option<Route>>;
     /// Enable or disable IPv4 forwarding on this link.
     ///
     /// Writes `net.ipv4.conf.<link>.forwarding`.
@@ -406,6 +474,9 @@ pub enum InfraError {
 
     #[error("invalid route: {0}")]
     InvalidRoute(String),
+
+    #[error("route to {0} not found")]
+    RouteNotFound(ipnet::IpNet),
 
     #[error("invalid prefix: {0} (max: {1})")]
     PrefixLenError(u8, u8),

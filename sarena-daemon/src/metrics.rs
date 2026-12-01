@@ -16,10 +16,7 @@ impl BootstrapStatistics {
     }
 
     fn named_stats(&self) -> [(&'static str, &SpanStat); 2] {
-        [
-	    ("overall", &self.overall),
-            ("k8sInit", &self.k8s_init),
-	]
+        [("overall", &self.overall), ("k8sInit", &self.k8s_init)]
     }
 
     fn record_duration(scope: &'static str, outcome: &'static str, duration: std::time::Duration) {

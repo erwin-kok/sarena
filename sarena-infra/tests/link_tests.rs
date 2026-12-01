@@ -772,3 +772,71 @@ async fn add_route_sets_table_and_mtu() {
     })
     .await;
 }
+
+#[tokio::test]
+#[ignore = "requires CAP_NET_ADMIN/CAP_SYS_ADMIN and a writable /run/netns"]
+async fn upsert_lookup_and_delete_route_via_nexthop() {
+    test_support::with_temp_netns("dpi-rtul-", |ns| async move {
+        let mut network_provisioner = NetlinkNetworkProvisioner;
+        let netns = Netns::open_path(&ns).expect("open temp netns");
+        let name = test_support::unique_name("dpirt6-");
+        let peer_name = test_support::unique_name("dpirt7-");
+        let pair = network_provisioner
+            .create_veth(VethSpec {
+                host_ifname: name.clone(),
+                peer_ifname: peer_name.clone(),
+                host_mac: None,
+                peer_mac: None,
+            })
+            .await
+            .expect("create_veth failed");
+        let (mut host, mut peer) = (pair.host, pair.peer);
+        peer.set_ns(&netns).await.expect("peer set_ns failed");
+        host.set_ns(&netns)
+            .await
+            .expect("link_setns failed for host");
+        host.set_up().await.expect("link_set_up failed");
+
+        // Like a node route: no address on the link's subnet, the nexthop is
+        // made reachable by the direct route `upsert_route` adds.
+        let router = Ipv4Addr::new(10, 66, 0, 1);
+        host.add_addr(InterfaceAddress::new(IpAddr::V4(router), 32).unwrap())
+            .await
+            .expect("add_addr failed");
+        let prefix = Ipv4Addr::new(10, 66, 0, 0);
+        let mut r = route(IpNet::new(IpAddr::V4(prefix), 16).unwrap());
+        r.nexthop = Some(IpAddr::V4(router));
+        r.local = Some(IpAddr::V4(router));
+        r.mtu = Some(1400);
+
+        assert_eq!(host.lookup_route(&r).await.expect("lookup failed"), None);
+
+        host.upsert_route(&r).await.expect("upsert_route failed");
+        host.upsert_route(&r)
+            .await
+            .expect("repeat upsert_route failed");
+
+        assert!(
+            find_route(&ns, router, 32).await.is_some(),
+            "route to nexthop"
+        );
+        let found = host
+            .lookup_route(&r)
+            .await
+            .expect("lookup failed")
+            .expect("route should be found");
+        assert_eq!(found.prefix, r.prefix);
+        assert_eq!(found.nexthop, r.nexthop);
+        assert_eq!(found.local, r.local);
+        assert_eq!(found.mtu, Some(1400));
+        assert_eq!(found.device.as_deref(), Some(name.as_str()));
+
+        host.delete_route(&r).await.expect("delete_route failed");
+        assert_eq!(host.lookup_route(&r).await.expect("lookup failed"), None);
+        assert!(matches!(
+            host.delete_route(&r).await,
+            Err(InfraError::RouteNotFound(_))
+        ));
+    })
+    .await;
+}

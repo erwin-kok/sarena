@@ -1,6 +1,9 @@
+use std::net::IpAddr;
+
 use crate::{
     Link, Netns, NetworkProvisioner, Res, VethPair, VethSpec,
     netlink_link::{self, NetlinkLink, create_veth_pair, sysctl_write},
+    route::Route,
 };
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -66,6 +69,10 @@ impl NetworkProvisioner for NetlinkNetworkProvisioner {
 
     async fn get_link_in_ns(&self, ns: &Netns, name: &str) -> Res<Self::LinkType> {
         netlink_link::get_link_by_name_in_ns(ns, name).await
+    }
+
+    async fn route_get(&self, ip: IpAddr) -> Res<Vec<Route>> {
+        netlink_link::route_get(ip).await
     }
 
     async fn list_links(&self) -> Res<Vec<Self::LinkType>> {

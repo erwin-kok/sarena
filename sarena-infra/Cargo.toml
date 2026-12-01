@@ -22,7 +22,7 @@ nix = { workspace = true, features = ["sched", "mount", "fs"] }
 rand = { workspace = true, features = ["thread_rng"] }
 serde = { workspace = true, features = ["derive", "std"] }
 thiserror = { workspace = true }
-tokio = { workspace = true, features = ["rt", "sync", "macros"] }
+tokio = { workspace = true, features = ["rt", "sync", "macros", "time"] }
 tracing = { workspace = true }
 
 # Netlink / rtnetlink. NOTE: these two need to be a mutually-compatible pair

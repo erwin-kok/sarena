@@ -1,8 +1,8 @@
-use std::path::Path;
+use std::{collections::HashMap, net::IpAddr, path::Path};
 
 use crate::{
     InfraError, Link, MacAddress, Netns, NetworkProvisioner, Res, VethPair, VethSpec,
-    mock_link::MockLink,
+    mock_link::MockLink, route::Route,
 };
 
 #[derive(Debug, Default)]
@@ -14,6 +14,9 @@ pub struct MockNetworkProvisioner {
     pub veths_created: Vec<VethSpec>,
     pub veths_deleted: Vec<VethPair<MockLink>>,
     pub links: Vec<MockLink>,
+    /// What [`NetworkProvisioner::route_get`] returns per destination; no
+    /// routes for destinations not listed.
+    pub routes_to: HashMap<IpAddr, Vec<Route>>,
     next_ifindex: u32,
 }
 
@@ -108,6 +111,10 @@ impl NetworkProvisioner for MockNetworkProvisioner {
         self.get_link_in_ns_impl(Some(&ns.path), name)
     }
 
+    async fn route_get(&self, ip: IpAddr) -> Res<Vec<Route>> {
+        Ok(self.routes_to.get(&ip).cloned().unwrap_or_default())
+    }
+
     async fn list_links(&self) -> Res<Vec<Self::LinkType>> {
         Ok(self.list_links_in_ns_impl(None))
     }
@@ -145,7 +152,7 @@ mod tests {
     use std::net::IpAddr;
 
     use super::*;
-    use crate::{MacAddress, Res};
+    use crate::{AddressFamily, AddressScope, MacAddress, Res};
 
     async fn provision_and_start_port<P: NetworkProvisioner>(
         network_provisioner: &mut P,
@@ -199,5 +206,67 @@ mod tests {
             .map(|ip| ip.parse().unwrap())
             .collect();
         assert_eq!(excluded, expected);
+    }
+
+    #[tokio::test]
+    async fn local_addresses_skip_link_local_loopback_and_excluded() {
+        let ip = |ip: &str| -> IpAddr { ip.parse().unwrap() };
+        let link = |ifname: &str, oper_up: bool, addrs: &[(&str, AddressScope)]| MockLink {
+            ifname: ifname.to_owned(),
+            oper_up,
+            addr_calls: addrs
+                .iter()
+                .map(|(addr, _)| addr.parse().unwrap())
+                .collect(),
+            addr_scopes: addrs
+                .iter()
+                .map(|(addr, scope)| (addr.split('/').next().unwrap().parse().unwrap(), *scope))
+                .collect(),
+            ..MockLink::default()
+        };
+
+        let mut mock = MockNetworkProvisioner::default();
+        mock.add_link(link(
+            "eth0",
+            true,
+            &[
+                ("192.168.1.10/24", AddressScope::UNIVERSE),
+                ("2001:db8::10/64", AddressScope::UNIVERSE),
+                ("fe80::1/64", AddressScope::LINK),
+            ],
+        ));
+        mock.add_link(link(
+            "docker0",
+            true,
+            &[("172.17.0.1/16", AddressScope::UNIVERSE)],
+        ));
+        mock.add_link(link("lo", true, &[("127.0.0.1/8", AddressScope::HOST)]));
+        mock.add_link(link(
+            "sarena_host",
+            true,
+            &[
+                ("10.1.0.1/32", AddressScope::UNIVERSE),
+                ("169.254.0.1/32", AddressScope::LINK),
+            ],
+        ));
+
+        let v4 = mock
+            .local_addresses(AddressFamily::V4, "sarena_host")
+            .await
+            .unwrap();
+        assert_eq!(v4, [ip("192.168.1.10"), ip("10.1.0.1"), ip("169.254.0.1")]);
+
+        let v6 = mock
+            .local_addresses(AddressFamily::V6, "sarena_host")
+            .await
+            .unwrap();
+        assert_eq!(v6, [ip("2001:db8::10")]);
+
+        // Without the host link, there are no link-local addresses.
+        let v4 = mock
+            .local_addresses(AddressFamily::V4, "missing")
+            .await
+            .unwrap();
+        assert_eq!(v4, [ip("192.168.1.10"), ip("10.1.0.1")]);
     }
 }

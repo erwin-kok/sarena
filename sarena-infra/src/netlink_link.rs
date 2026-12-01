@@ -2,15 +2,21 @@ use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     os::fd::{AsRawFd, RawFd},
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 use aya::programs::{SchedClassifier, TcAttachType};
 use futures::TryStreamExt;
+use ipnet::IpNet;
 use netlink_packet_route::{
     address::{AddressAttribute, AddressFlags, AddressHeaderFlags, AddressMessage},
     link::{InfoData, InfoKind, InfoVeth, LinkAttribute, LinkFlags, LinkInfo, LinkMessage, State},
-    route::{RouteAttribute, RouteMetric, RouteScope},
+    route::{
+        RouteAddress, RouteAttribute, RouteHeader, RouteMessage, RouteMetric, RouteProtocol,
+        RouteScope, RouteType,
+    },
 };
+use tracing::debug;
 
 use crate::{
     AddressFamily, AddressScope, InfraError, InterfaceAddress, Link, MacAddress, Netns,
@@ -112,6 +118,10 @@ impl Link for NetlinkLink {
 
     fn ifindex(&self) -> u32 {
         self.index
+    }
+
+    fn mtu(&self) -> Option<u32> {
+        self.mtu
     }
 
     fn is_oper_up(&self) -> bool {
@@ -309,6 +319,51 @@ impl Link for NetlinkLink {
         } else {
             let handle = default_handle()?;
             link_add_route_impl(&handle, index, &route).await
+        }
+    }
+
+    async fn upsert_route(&mut self, route: &Route) -> Res<()> {
+        let index = self.index;
+        let route = route.clone();
+        if let Some(ns) = &self.netns {
+            let netns = Netns::open_path(ns)?;
+            netns
+                .run(move |handle| async move { link_upsert_route_impl(&handle, index, &route).await })
+                .await
+        } else {
+            let handle = default_handle()?;
+            link_upsert_route_impl(&handle, index, &route).await
+        }
+    }
+
+    async fn delete_route(&mut self, route: &Route) -> Res<()> {
+        let index = self.index;
+        let route = route.clone();
+        if let Some(ns) = &self.netns {
+            let netns = Netns::open_path(ns)?;
+            netns
+                .run(move |handle| async move { link_delete_route_impl(&handle, index, &route).await })
+                .await
+        } else {
+            let handle = default_handle()?;
+            link_delete_route_impl(&handle, index, &route).await
+        }
+    }
+
+    async fn lookup_route(&self, route: &Route) -> Res<Option<Route>> {
+        let index = self.index;
+        let name = self.name.clone();
+        let route = route.clone();
+        if let Some(ns) = &self.netns {
+            let netns = Netns::open_path(ns)?;
+            netns
+                .run(move |handle| async move {
+                    link_lookup_route_impl(&handle, index, &name, &route).await
+                })
+                .await
+        } else {
+            let handle = default_handle()?;
+            link_lookup_route_impl(&handle, index, &name, &route).await
         }
     }
 
@@ -876,6 +931,330 @@ async fn link_add_route_impl(handle: &rtnetlink::Handle, index: u32, route: &Rou
     request.execute().await.map_err(InfraError::Netlink)
 }
 
+/// How often [`link_upsert_route_impl`] tries to install a route.
+const ROUTE_REPLACE_MAX_TRIES: u32 = 10;
+/// How long [`link_upsert_route_impl`] waits between tries.
+const ROUTE_REPLACE_RETRY_INTERVAL: Duration = Duration::from_millis(100);
+
+/// The scope `route` is installed with: `route.scope`, except that a local
+/// route without a (non-universe) scope gets host scope.
+fn route_scope(route: &Route) -> RouteScope {
+    match route.scope {
+        Some(scope) if scope != RouteScope::Universe => scope,
+        _ if route.kind == Some(RouteType::Local) => RouteScope::Host,
+        _ => RouteScope::Universe,
+    }
+}
+
+fn invalid_route(err: impl std::fmt::Display) -> InfraError {
+    InfraError::InvalidRoute(err.to_string())
+}
+
+/// The kernel route message installing `route` via the link with the given
+/// index.
+fn route_message(index: u32, route: &Route) -> Res<RouteMessage> {
+    let mut builder = rtnetlink::RouteMessageBuilder::<IpAddr>::new()
+        .destination_prefix(route.prefix.addr(), route.prefix.prefix_len())
+        .map_err(invalid_route)?
+        .output_interface(index)
+        .scope(route_scope(route));
+
+    if let Some(nexthop) = route.nexthop {
+        builder = builder.gateway(nexthop).map_err(invalid_route)?;
+    }
+    if let Some(local) = route.local {
+        builder = builder.pref_source(local).map_err(invalid_route)?;
+    }
+    if let Some(proto) = route.proto {
+        builder = builder.protocol(proto);
+    }
+    if let Some(table) = route.table {
+        builder = builder.table_id(table);
+    }
+    if let Some(kind) = route.kind {
+        builder = builder.kind(kind);
+    }
+    if let Some(priority) = route.priority {
+        builder = builder.priority(priority);
+    }
+
+    let mut message = builder.build();
+    // An MTU of 0 means "not set".
+    if let Some(mtu) = route.mtu.filter(|&mtu| mtu != 0) {
+        message
+            .attributes
+            .push(RouteAttribute::Metrics(vec![RouteMetric::Mtu(mtu)]));
+    }
+    Ok(message)
+}
+
+/// The direct (L2) route making `nexthop` reachable via the link with the
+/// given index: `nexthop dev <link>`, in `route.table`.
+fn nexthop_route_message(index: u32, route: &Route, nexthop: IpAddr) -> Res<RouteMessage> {
+    let host_prefix_len = match nexthop {
+        IpAddr::V4(_) => 32,
+        IpAddr::V6(_) => 128,
+    };
+    let mut builder = rtnetlink::RouteMessageBuilder::<IpAddr>::new()
+        .destination_prefix(nexthop, host_prefix_len)
+        .map_err(invalid_route)?
+        .output_interface(index);
+    // The kernel reports IPv6 routes with universe scope whatever scope they
+    // were added with, so only IPv4 gets link scope.
+    if nexthop.is_ipv4() {
+        builder = builder.scope(RouteScope::Link);
+    }
+    if let Some(table) = route.table {
+        builder = builder.table_id(table);
+    }
+    Ok(builder.build())
+}
+
+/// Installs `route` via the link with the given index, see
+/// [`Link::upsert_route`]; called from within an active namespace.
+async fn link_upsert_route_impl(handle: &rtnetlink::Handle, index: u32, route: &Route) -> Res<()> {
+    let message = route_message(index, route)?;
+    let nexthop_message = route
+        .nexthop
+        .map(|nexthop| nexthop_route_message(index, route, nexthop))
+        .transpose()?;
+
+    if let Some(nexthop_message) = &nexthop_message {
+        handle
+            .route()
+            .add(nexthop_message.clone())
+            .replace()
+            .execute()
+            .await
+            .map_err(InfraError::Netlink)?;
+    }
+
+    // Right after adding the route to the nexthop, the kernel may still
+    // reject a route via that nexthop (EINVAL), so retry.
+    let mut tries = 1;
+    let err = loop {
+        match handle
+            .route()
+            .add(message.clone())
+            .replace()
+            .execute()
+            .await
+        {
+            Ok(()) => return Ok(()),
+            Err(err) if tries == ROUTE_REPLACE_MAX_TRIES => break err,
+            Err(err) => {
+                debug!(%route, %err, tries, "unable to install route, retrying");
+                tries += 1;
+                tokio::time::sleep(ROUTE_REPLACE_RETRY_INTERVAL).await;
+            }
+        }
+    };
+
+    if let Some(nexthop_message) = nexthop_message
+        && let Err(err) = handle.route().del(nexthop_message).execute().await
+    {
+        debug!(%route, %err, "unable to remove route to nexthop");
+    }
+    Err(InfraError::Netlink(err))
+}
+
+/// Removes the route to `route.prefix` via the link with the given index,
+/// see [`Link::delete_route`]; called from within an active namespace.
+async fn link_delete_route_impl(handle: &rtnetlink::Handle, index: u32, route: &Route) -> Res<()> {
+    // Deleting an IPv6 route with a nexthop or preferred source set fails, so
+    // match on the prefix only.
+    let mut builder = rtnetlink::RouteMessageBuilder::<IpAddr>::new()
+        .destination_prefix(route.prefix.addr(), route.prefix.prefix_len())
+        .map_err(invalid_route)?
+        .output_interface(index);
+    if let Some(table) = route.table {
+        builder = builder.table_id(table);
+    }
+    let mut message = builder.build();
+    // Unspecified protocol and type match any; universe scope (0) matches any
+    // scope. Only IPv4 routes can be selected by scope.
+    message.header.protocol = RouteProtocol::Unspec;
+    message.header.kind = RouteType::Unspec;
+    message.header.scope = match route.prefix {
+        IpNet::V4(_) => route.scope.unwrap_or_default(),
+        IpNet::V6(_) => RouteScope::Universe,
+    };
+
+    match handle.route().del(message).execute().await {
+        Ok(()) => Ok(()),
+        Err(rtnetlink::Error::NetlinkError(err))
+            if err.raw_code() == -(nix::errno::Errno::ESRCH as i32) =>
+        {
+            Err(InfraError::RouteNotFound(route.prefix))
+        }
+        Err(err) => Err(InfraError::Netlink(err)),
+    }
+}
+
+/// The parts of a kernel route [`link_lookup_route_impl`] matches on and
+/// returns.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct InstalledRoute {
+    prefix: IpNet,
+    oif: Option<u32>,
+    table: u32,
+    scope: RouteScope,
+    gateway: Option<IpAddr>,
+    pref_source: Option<IpAddr>,
+    mtu: Option<u32>,
+}
+
+impl InstalledRoute {
+    fn into_route(self, device: Option<String>) -> Route {
+        Route {
+            prefix: self.prefix,
+            nexthop: self.gateway,
+            local: self.pref_source,
+            device,
+            mtu: self.mtu,
+            scope: Some(self.scope),
+            table: Some(self.table),
+            ..Route::default()
+        }
+    }
+}
+
+fn route_address(address: &RouteAddress) -> Option<IpAddr> {
+    match address {
+        RouteAddress::Inet(ip) => Some(IpAddr::V4(*ip)),
+        RouteAddress::Inet6(ip) => Some(IpAddr::V6(*ip)),
+        _ => None,
+    }
+}
+
+/// Parses a route dumped by the kernel; `None` for non-IP routes.
+fn parse_route(message: &RouteMessage) -> Option<InstalledRoute> {
+    let unspecified = match message.header.address_family {
+        netlink_packet_route::AddressFamily::Inet => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+        netlink_packet_route::AddressFamily::Inet6 => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+        _ => return None,
+    };
+    let mut route = InstalledRoute {
+        // A default route has no destination attribute.
+        prefix: IpNet::new(unspecified, message.header.destination_prefix_length).ok()?,
+        oif: None,
+        table: u32::from(message.header.table),
+        scope: message.header.scope,
+        gateway: None,
+        pref_source: None,
+        mtu: None,
+    };
+    for attribute in &message.attributes {
+        match attribute {
+            RouteAttribute::Destination(address) => {
+                let ip = route_address(address)?;
+                route.prefix = IpNet::new(ip, message.header.destination_prefix_length).ok()?;
+            }
+            RouteAttribute::Oif(index) => route.oif = Some(*index),
+            RouteAttribute::Table(table) => route.table = *table,
+            RouteAttribute::Gateway(address) => route.gateway = route_address(address),
+            RouteAttribute::PrefSource(address) => route.pref_source = route_address(address),
+            RouteAttribute::Metrics(metrics) => {
+                route.mtu = metrics.iter().find_map(|metric| match metric {
+                    RouteMetric::Mtu(mtu) => Some(*mtu),
+                    _ => None,
+                });
+            }
+            _ => {}
+        }
+    }
+    Some(route)
+}
+
+/// Whether `installed` is the route `route` via the link with the given
+/// index describes, see [`Link::lookup_route`].
+fn route_matches(installed: &InstalledRoute, index: u32, route: &Route) -> bool {
+    installed.oif == Some(index)
+        && installed.table == route.table.unwrap_or(u32::from(RouteHeader::RT_TABLE_MAIN))
+        && installed.prefix == route.prefix
+        && installed.scope == route_scope(route)
+        && installed.gateway == route.nexthop
+}
+
+/// Finds the installed route matching `route` via the link with the given
+/// index and name, see [`Link::lookup_route`]; called from within an active
+/// namespace.
+async fn link_lookup_route_impl(
+    handle: &rtnetlink::Handle,
+    index: u32,
+    name: &str,
+    route: &Route,
+) -> Res<Option<Route>> {
+    let mut filter = RouteMessage::default();
+    filter.header.address_family = match route.prefix {
+        IpNet::V4(_) => netlink_packet_route::AddressFamily::Inet,
+        IpNet::V6(_) => netlink_packet_route::AddressFamily::Inet6,
+    };
+    let messages: Vec<RouteMessage> = handle
+        .route()
+        .get(filter)
+        .execute()
+        .try_collect()
+        .await
+        .map_err(InfraError::Netlink)?;
+
+    Ok(messages
+        .iter()
+        .filter_map(parse_route)
+        .find(|installed| route_matches(installed, index, route))
+        .map(|installed| installed.into_route(Some(name.to_owned()))))
+}
+
+/// The routes the kernel would use to reach `ip`, see
+/// [`crate::NetworkProvisioner::route_get`].
+pub(crate) async fn route_get(ip: IpAddr) -> Res<Vec<Route>> {
+    let handle = default_handle()?;
+    route_get_impl(&handle, ip).await
+}
+
+/// See [`route_get`]; called from within an active namespace.
+async fn route_get_impl(handle: &rtnetlink::Handle, ip: IpAddr) -> Res<Vec<Route>> {
+    let host_prefix_len = if ip.is_ipv4() { 32 } else { 128 };
+    // A destination makes this a route lookup (`RTM_GETROUTE` without
+    // `NLM_F_DUMP`), not a dump of the routing table.
+    let message = rtnetlink::RouteMessageBuilder::<IpAddr>::new()
+        .destination_prefix(ip, host_prefix_len)
+        .map_err(invalid_route)?
+        .build();
+    let messages: Vec<RouteMessage> = handle
+        .route()
+        .get(message)
+        .execute()
+        .try_collect()
+        .await
+        .map_err(InfraError::Netlink)?;
+
+    let mut routes = Vec::new();
+    for installed in messages.iter().filter_map(parse_route) {
+        let device = match installed.oif {
+            Some(index) => Some(link_name_by_index(handle, index).await?),
+            None => None,
+        };
+        routes.push(installed.into_route(device));
+    }
+    Ok(routes)
+}
+
+/// The name of the link with the given index; called from within an active
+/// namespace.
+async fn link_name_by_index(handle: &rtnetlink::Handle, index: u32) -> Res<String> {
+    handle
+        .link()
+        .get()
+        .match_index(index)
+        .execute()
+        .try_next()
+        .await
+        .map_err(InfraError::Netlink)?
+        .map(|msg| parse_link(msg).name)
+        .ok_or_else(|| InfraError::LinkNotFound(format!("index {index}")))
+}
+
 /// Rename the link with the given index; called from within an active namespace.
 async fn link_rename_impl(handle: &rtnetlink::Handle, index: u32, new_name: &str) -> Res<()> {
     let mut msg = LinkMessage::default();
@@ -925,4 +1304,117 @@ pub(crate) fn sysctl_write(path: &str, value: &str) -> Res<()> {
         context: format!("write {path}"),
         source: e,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn route(prefix: &str) -> Route {
+        Route {
+            prefix: prefix.parse().unwrap(),
+            ..Route::default()
+        }
+    }
+
+    #[test]
+    fn route_scope_defaults_to_universe_and_host_for_local_routes() {
+        let mut r = route("10.0.0.0/8");
+        assert_eq!(route_scope(&r), RouteScope::Universe);
+
+        r.kind = Some(RouteType::Local);
+        assert_eq!(route_scope(&r), RouteScope::Host);
+
+        r.scope = Some(RouteScope::Link);
+        assert_eq!(route_scope(&r), RouteScope::Link);
+    }
+
+    #[test]
+    fn parse_route_reads_prefix_gateway_and_mtu() {
+        let mut r = route("10.2.0.0/16");
+        r.nexthop = Some("10.1.0.1".parse().unwrap());
+        r.local = Some("10.1.0.1".parse().unwrap());
+        r.mtu = Some(1400);
+        let mut message = route_message(7, &r).unwrap();
+        message.attributes.push(RouteAttribute::Oif(7));
+
+        let installed = parse_route(&message).unwrap();
+
+        assert_eq!(installed.prefix, r.prefix);
+        assert_eq!(installed.gateway, r.nexthop);
+        assert_eq!(installed.pref_source, r.local);
+        assert_eq!(installed.mtu, Some(1400));
+        assert_eq!(installed.table, u32::from(RouteHeader::RT_TABLE_MAIN));
+        assert!(route_matches(&installed, 7, &r));
+    }
+
+    #[test]
+    fn route_matches_requires_link_table_prefix_scope_and_gateway() {
+        let mut r = route("10.2.0.0/16");
+        r.nexthop = Some("10.1.0.1".parse().unwrap());
+        let installed = InstalledRoute {
+            prefix: r.prefix,
+            oif: Some(7),
+            table: u32::from(RouteHeader::RT_TABLE_MAIN),
+            scope: RouteScope::Universe,
+            gateway: r.nexthop,
+            pref_source: None,
+            mtu: None,
+        };
+        assert!(route_matches(&installed, 7, &r));
+
+        assert!(!route_matches(&installed, 8, &r));
+        assert!(!route_matches(
+            &InstalledRoute {
+                table: 100,
+                ..installed.clone()
+            },
+            7,
+            &r
+        ));
+        assert!(!route_matches(
+            &InstalledRoute {
+                prefix: "10.2.0.0/24".parse().unwrap(),
+                ..installed.clone()
+            },
+            7,
+            &r
+        ));
+        assert!(!route_matches(
+            &InstalledRoute {
+                scope: RouteScope::Link,
+                ..installed.clone()
+            },
+            7,
+            &r
+        ));
+        assert!(!route_matches(
+            &InstalledRoute {
+                gateway: None,
+                ..installed.clone()
+            },
+            7,
+            &r
+        ));
+
+        r.table = Some(100);
+        assert!(route_matches(
+            &InstalledRoute {
+                table: 100,
+                ..installed
+            },
+            7,
+            &r
+        ));
+    }
+
+    #[test]
+    fn default_route_has_unspecified_prefix() {
+        let mut message = RouteMessage::default();
+        message.header.address_family = netlink_packet_route::AddressFamily::Inet;
+
+        let installed = parse_route(&message).unwrap();
+
+        assert_eq!(installed.prefix, "0.0.0.0/0".parse::<IpNet>().unwrap());
+    }
 }

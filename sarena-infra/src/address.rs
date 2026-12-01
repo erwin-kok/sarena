@@ -19,6 +19,15 @@ impl AddressFamily {
     }
 }
 
+impl fmt::Display for AddressFamily {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::V4 => "IPv4",
+            Self::V6 => "IPv6",
+        })
+    }
+}
+
 /// An address's scope (`ifa_scope`, the `RT_SCOPE_*` values): how far away
 /// it is meaningful. Smaller is wider, so `scope <= max` reads as "at least
 /// as wide as `max`". Values 1..=199 are user defined.

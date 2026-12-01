@@ -2,6 +2,7 @@ use std::{
     collections::HashMap,
     net::{IpAddr, Ipv4Addr},
     path::{Path, PathBuf},
+    sync::{Arc, Mutex},
 };
 
 use aya::programs::TcAttachType;
@@ -26,6 +27,8 @@ pub struct MockLink {
     pub oper_up: bool,
     pub up_calls: u32,
     pub down_calls: u32,
+    /// What [`Link::mtu`] reports; [`Link::set_mtu`] updates it.
+    pub mtu: Option<u32>,
     pub mtu_calls: Vec<u32>,
     pub mac_calls: Vec<MacAddress>,
     pub addr_calls: Vec<InterfaceAddress>,
@@ -36,6 +39,12 @@ pub struct MockLink {
     pub delete_addr_calls: Vec<InterfaceAddress>,
     pub gateway_calls: Vec<Ipv4Addr>,
     pub route_calls: Vec<Route>,
+    /// Routes installed by [`Link::upsert_route`], removed by
+    /// [`Link::delete_route`] and found by [`Link::lookup_route`] (by prefix
+    /// and table). Shared between clones, so routes installed via a link a
+    /// [`MockNetworkProvisioner`](crate::MockNetworkProvisioner) handed out
+    /// are visible to later lookups and to the test.
+    pub routes: Arc<Mutex<Vec<Route>>>,
     pub ipv4_forwarding_calls: Vec<bool>,
     pub ipv6_forwarding_calls: Vec<bool>,
     pub ipv6_disable_calls: Vec<bool>,
@@ -63,6 +72,10 @@ impl Link for MockLink {
         self.ifindex
     }
 
+    fn mtu(&self) -> Option<u32> {
+        self.mtu
+    }
+
     fn is_oper_up(&self) -> bool {
         self.oper_up
     }
@@ -82,6 +95,7 @@ impl Link for MockLink {
     }
 
     async fn set_mtu(&mut self, mtu: u32) -> Res<()> {
+        self.mtu = Some(mtu);
         self.mtu_calls.push(mtu);
         Ok(())
     }
@@ -151,6 +165,33 @@ impl Link for MockLink {
         Ok(())
     }
 
+    async fn upsert_route(&mut self, route: &Route) -> Res<()> {
+        let mut routes = self.routes.lock().unwrap();
+        routes.retain(|r| !same_route(r, route));
+        routes.push(route.clone());
+        Ok(())
+    }
+
+    async fn delete_route(&mut self, route: &Route) -> Res<()> {
+        let mut routes = self.routes.lock().unwrap();
+        let count = routes.len();
+        routes.retain(|r| !same_route(r, route));
+        if routes.len() == count {
+            return Err(InfraError::RouteNotFound(route.prefix));
+        }
+        Ok(())
+    }
+
+    async fn lookup_route(&self, route: &Route) -> Res<Option<Route>> {
+        Ok(self
+            .routes
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|r| same_route(r, route) && r.nexthop == route.nexthop)
+            .cloned())
+    }
+
     async fn set_ipv4_forwarding(&mut self, enabled: bool) -> Res<()> {
         self.ipv4_forwarding_calls.push(enabled);
         Ok(())
@@ -216,6 +257,11 @@ impl TcxAttach for MockLink {
             .push((program.to_string(), attach_type));
         Ok(self.has_tcx_link_result)
     }
+}
+
+/// Whether `a` and `b` are routes to the same prefix in the same table.
+fn same_route(a: &Route, b: &Route) -> bool {
+    a.prefix == b.prefix && a.table == b.table
 }
 
 #[cfg(test)]
