@@ -1,11 +1,8 @@
-use std::{
-    collections::HashMap,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr},
-};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use ipnet::IpNet;
 
-use crate::ipam::{IpamError, POOL_DEFAULT, Res, bitmap::AllocationBitmap};
+use crate::ipam::{IpamError, Res, bitmap::AllocationBitmap};
 
 pub struct HostScopeAllocator {
     net: IpNet,
@@ -76,14 +73,13 @@ impl HostScopeAllocator {
             .for_each(|offset| f(offset_to_ip(self.base, offset, self.net)));
     }
 
-    pub fn dump(&self) -> (HashMap<String, HashMap<String, String>>, String) {
-        let mut alloc = HashMap::new();
-        self.for_each(|ip| {
-            alloc.insert(ip.to_string(), String::new());
-        });
+    /// The allocated IPs and a status line.
+    pub fn dump(&self) -> (Vec<IpAddr>, String) {
+        let mut alloc = Vec::new();
+        self.for_each(|ip| alloc.push(ip));
         let max_ips = count_ips_in_cidr(self.net);
         let status = format!("{}/{} allocated from {}", alloc.len(), max_ips, self.net);
-        (HashMap::from([(POOL_DEFAULT.to_string(), alloc)]), status)
+        (alloc, status)
     }
 
     fn contains(&self, ip: IpAddr) -> Option<usize> {
@@ -366,16 +362,15 @@ mod tests {
     }
 
     #[test]
-    fn dump_reports_allocated_ips_under_the_default_pool() {
+    fn dump_reports_allocated_ips() {
         let a = HostScopeAllocator::new(cidr("10.0.0.0/29")); // 6 usable
         let first = a.allocate_next().unwrap();
         let second = a.allocate_next().unwrap();
 
-        let (by_pool, status) = a.dump();
-        let default_pool_alloc = &by_pool[POOL_DEFAULT];
-        assert_eq!(default_pool_alloc.len(), 2);
-        assert!(default_pool_alloc.contains_key(&first.to_string()));
-        assert!(default_pool_alloc.contains_key(&second.to_string()));
+        let (alloc, status) = a.dump();
+        assert_eq!(alloc.len(), 2);
+        assert!(alloc.contains(&first));
+        assert!(alloc.contains(&second));
         assert_eq!(status, "2/6 allocated from 10.0.0.0/29");
     }
 

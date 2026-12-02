@@ -1,6 +1,7 @@
 use std::{net::IpAddr, sync::Arc};
 
 use async_trait::async_trait;
+use ipnet::IpNet;
 use sarena_infra::{
     InterfaceAddress, Link as _, MacAddress, NetlinkNetworkProvisioner, NetworkProvisioner as _,
     route::Route,
@@ -78,7 +79,7 @@ async fn start_control_plane(config: &DataPlaneConfig) -> Res<DefaultDataPlaneIn
         let route = Route {
             nexthop: Some(config.internal_ip),
             local: Some(config.internal_ip),
-            prefix,
+            prefix: IpNet::V4(prefix),
             mtu: Some(1500),
             ..Default::default()
         };

@@ -27,7 +27,7 @@ config = { workspace = true, features = ["toml", "json", "yaml"] }
 http = { workspace = true }
 hyper = { workspace = true }
 hyper-util = { workspace = true }
-ipnet = { workspace = true }
+ipnet = { workspace = true, features = ["serde"] }
 kube = { workspace = true }
 metrics = { workspace = true }
 metrics-exporter-prometheus = { workspace = true }
@@ -43,6 +43,10 @@ tower = { workspace = true }
 tower-http = { workspace = true }
 tracing = { workspace = true }
 uuid = { workspace = true }
+
+[dev-dependencies]
+sarena-data-plane = { path = "../sarena-data-plane", features = ["test-util"] }
+tokio = { workspace = true, features = ["test-util"] }
 
 [[bin]]
 name = "sarena-daemon"

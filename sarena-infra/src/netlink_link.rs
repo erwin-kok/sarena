@@ -1,4 +1,5 @@
 use std::{
+    collections::{HashMap, hash_map::Entry},
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     os::fd::{AsRawFd, RawFd},
     path::{Path, PathBuf},
@@ -1237,6 +1238,49 @@ async fn route_get_impl(handle: &rtnetlink::Handle, ip: IpAddr) -> Res<Vec<Route
         };
         routes.push(installed.into_route(device));
     }
+    Ok(routes)
+}
+
+/// The routes of the main table, see [`crate::NetworkProvisioner::list_routes`].
+pub(crate) async fn list_routes() -> Res<Vec<Route>> {
+    let handle = default_handle()?;
+    list_routes_impl(&handle).await
+}
+
+/// See [`list_routes`]; called from within an active namespace.
+async fn list_routes_impl(handle: &rtnetlink::Handle) -> Res<Vec<Route>> {
+    let mut routes = Vec::new();
+    let mut link_names: HashMap<u32, String> = HashMap::new();
+
+    for address_family in [
+        netlink_packet_route::AddressFamily::Inet,
+        netlink_packet_route::AddressFamily::Inet6,
+    ] {
+        let mut filter = RouteMessage::default();
+        filter.header.address_family = address_family;
+        let messages: Vec<RouteMessage> = handle
+            .route()
+            .get(filter)
+            .execute()
+            .try_collect()
+            .await
+            .map_err(InfraError::Netlink)?;
+
+        for installed in messages.iter().filter_map(parse_route) {
+            if installed.table != u32::from(RouteHeader::RT_TABLE_MAIN) {
+                continue;
+            }
+            let mut device = None;
+            if let Some(index) = installed.oif {
+                if let Entry::Vacant(entry) = link_names.entry(index) {
+                    entry.insert(link_name_by_index(handle, index).await?);
+                }
+                device = link_names.get(&index).cloned();
+            }
+            routes.push(installed.into_route(device));
+        }
+    }
+
     Ok(routes)
 }
 

@@ -95,6 +95,10 @@ pub trait NetworkProvisioner {
     /// namespace (`ip route get <ip>`), each with its `device` set to the
     /// name of the outgoing link. Fails when `ip` is unreachable.
     async fn route_get(&self, ip: IpAddr) -> Res<Vec<Route>>;
+    /// The IPv4 and IPv6 routes of the main routing table in the default
+    /// namespace (`ip route show` / `ip -6 route show`), each with its
+    /// `device` set to the name of the outgoing link, if it has one.
+    async fn list_routes(&self) -> Res<Vec<Route>>;
     /// List all links visible in the default namespace.
     async fn list_links(&self) -> Res<Vec<Self::LinkType>>;
     /// List all links visible inside namespace `ns`.

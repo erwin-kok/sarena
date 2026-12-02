@@ -75,6 +75,10 @@ impl NetworkProvisioner for NetlinkNetworkProvisioner {
         netlink_link::route_get(ip).await
     }
 
+    async fn list_routes(&self) -> Res<Vec<Route>> {
+        netlink_link::list_routes().await
+    }
+
     async fn list_links(&self) -> Res<Vec<Self::LinkType>> {
         netlink_link::list_links().await
     }

@@ -26,6 +26,7 @@ pub use loader::{
 #[cfg(any(test, feature = "test-util"))]
 pub use loader::{LoaderCall, MockDataplaneLoader};
 pub use maps::{CallsMap, EndpointConfigMap, LxcMap, MetricsMap};
+pub use netlink::SARENA_HOST;
 pub use sarena_infra::{InterfaceAddress, MacAddress};
 pub use setup::DefaultDataPlane;
 

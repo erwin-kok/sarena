@@ -17,6 +17,8 @@ pub struct MockNetworkProvisioner {
     /// What [`NetworkProvisioner::route_get`] returns per destination; no
     /// routes for destinations not listed.
     pub routes_to: HashMap<IpAddr, Vec<Route>>,
+    /// What [`NetworkProvisioner::list_routes`] returns.
+    pub routes: Vec<Route>,
     next_ifindex: u32,
 }
 
@@ -113,6 +115,10 @@ impl NetworkProvisioner for MockNetworkProvisioner {
 
     async fn route_get(&self, ip: IpAddr) -> Res<Vec<Route>> {
         Ok(self.routes_to.get(&ip).cloned().unwrap_or_default())
+    }
+
+    async fn list_routes(&self) -> Res<Vec<Route>> {
+        Ok(self.routes.clone())
     }
 
     async fn list_links(&self) -> Res<Vec<Self::LinkType>> {

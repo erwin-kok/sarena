@@ -1,6 +1,6 @@
-mod api_server;
 mod error;
 mod handlers;
+mod server;
 mod unix_stream;
 
-pub use api_server::ApiServer;
+pub use server::ApiServer;

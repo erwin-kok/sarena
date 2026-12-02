@@ -1,29 +1,34 @@
 use thiserror::Error;
 
-mod bitmap;
-mod host_scope;
-mod service;
+use crate::ipam::family::Family;
 
-pub use service::DefaultIpamService;
-
-pub const POOL_DEFAULT: &str = "default";
+pub mod bitmap;
+pub mod blacklist;
+pub mod family;
+pub mod host_scope;
+pub mod service;
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum IpamError {
-    #[error("IPv4 is disabled")]
+    #[error("IPv4 allocation disabled")]
     Ipv4Disabled,
 
-    #[error("IPv6 is disabled")]
+    #[error("IPv6 allocation disabled")]
     Ipv6Disabled,
 
-    #[error("IP {0} is excluded, owned by {1}")]
-    ExcludedError(String, String),
+    /// The family is enabled but the local node has no allocation range for
+    /// it (yet).
+    #[error("{0} allocation range unavailable")]
+    MissingAllocationRange(Family),
 
-    #[error("unable to restore IP {0} for {1:?}: pool name must be provided")]
-    PoolRequiredForAllocate(String, String),
+    #[error("IP {0} is blacklisted, owned by {1}")]
+    Blacklisted(String, String),
 
-    #[error("no IPAM pool provided for IP release of {0}")]
-    PoolRequiredForRelease(String),
+    #[error("Invalid IP address: {0}")]
+    InvalidIp(String),
+
+    #[error("Invalid IP address or owner name: {0}")]
+    InvalidIpOrOwner(String),
 
     #[error("range is full")]
     RangeFull,
@@ -31,20 +36,17 @@ pub enum IpamError {
     #[error("provided IP is already allocated")]
     AlreadyAllocated,
 
-    #[error("the provided network does not match the current range")]
-    MismatchedNetwork,
-
     #[error("provided IP is not in the valid range. The range of valid IPs is {valid_range}")]
     NotInRange { valid_range: String },
 
-    /// Port of `allocateNextFamily`'s `pool == ""` branch (which falls
-    /// back to `determineIPAMPool`, backed by a `metadata` dependency
-    /// this crate doesn't have yet) -- rather than guessing at that
-    /// lookup, an empty pool here is just an error.
-    #[error(
-        "unable to determine IPAM pool for owner {0:?}: automatic pool determination is not implemented"
-    )]
-    PoolDeterminationUnavailable(String),
+    #[error("expiration timer already registered")]
+    ExpirationTimerAlreadyRegistered,
+
+    #[error("no expiration timer registered")]
+    NoExpirationTimer,
+
+    #[error("UUID mismatch, not stopping expiration timer")]
+    ExpirationTimerUuidMismatch,
 }
 
 pub type Res<T> = Result<T, IpamError>;

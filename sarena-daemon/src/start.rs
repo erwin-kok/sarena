@@ -8,11 +8,11 @@ use std::{
 };
 
 use anyhow::Context as _;
-use ipnet::{IpNet, Ipv4Net};
+use ipnet::Ipv4Net;
 use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
 use sarena_api_types_v1::daemon::SarenaVersion;
 use sarena_data_plane::{
-    DataPlane as _, DataPlaneConfig, DefaultDataPlane, EndpointManager, PinRoot,
+    DataPlane as _, DataPlaneConfig, DefaultDataPlane, EndpointManager, PinRoot, SARENA_HOST,
 };
 use sarena_infra::{NetlinkNetworkProvisioner, NetworkProvisioner};
 use sarena_kubernetes::client::ClientOptions;
@@ -20,14 +20,14 @@ use sarena_utils::{TracingConfig, logging, version};
 use semver::{Version, VersionReq};
 use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::{
     api_server::ApiServer,
     cli::Cli,
     config::{Config, load_config},
     daemon::Daemon,
-    ipam::DefaultIpamService,
+    ipam::service::DefaultIpamService,
     metrics::BootstrapStatistics,
     node::LocalNode,
     shutdown::{DaemonTasks, spawn_signal_handler, wait_for_shutdown},
@@ -77,13 +77,20 @@ pub async fn start_daemon(cli: Cli) -> anyhow::Result<()> {
     fs::create_dir_all(&config.runtime_path).with_context(|| {
         format!(
             "failed to create runtime path directory {}",
-            config.runtime_path.display()
+            config.runtime_path.display() 
         )
     })?;
     fs::create_dir_all(&config.statedir_path).with_context(|| {
         format!(
             "failed to create statedir directory {}",
             config.statedir_path.display()
+        )
+    })?;
+    let globals_dir = config.globals_dir();
+    fs::create_dir_all(&globals_dir).with_context(|| {
+        format!(
+            "failed to create globals directory {}",
+            globals_dir.display()
         )
     })?;
     if let Some(parent) = config.socket_path.parent() {
@@ -98,18 +105,15 @@ pub async fn start_daemon(cli: Cli) -> anyhow::Result<()> {
 
     let mut network_provisioner = NetlinkNetworkProvisioner;
 
-    let mut local_node = LocalNode::default();
+    let mut local_node = LocalNode {
+        ipv4_allocation_range: config.ipv4_range,
+        ipv6_address: config.ipv6_node_address,
+        ipv6_allocation_range: config.ipv6_range,
+        ..LocalNode::default()
+    };
     local_node
         .initialize(&network_provisioner, &config, None)
         .await?;
-
-    if let Some(ipv4) = config.ipv4_node_address {
-        local_node.ipv4_external_address = Some(ipv4);
-    }
-
-    if let Some(ipv6) = config.ipv6_node_address {
-        local_node.ipv6_address = Some(ipv6);
-    }
 
     network_provisioner
         .enable_ip_forwarding(config.enable_ipv6)
@@ -131,7 +135,7 @@ pub async fn start_daemon(cli: Cli) -> anyhow::Result<()> {
     let data_plane_config = DataPlaneConfig {
         gateway_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5)),
         internal_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 7)),
-        ipam_ipv4_subnet: Some(IpNet::V4(Ipv4Net::new(Ipv4Addr::new(10, 0, 10, 0), 24)?)),
+        ipam_ipv4_subnet: Some(Ipv4Net::new(Ipv4Addr::new(10, 0, 10, 0), 24)?),
         ipam_ipv6_subnet: None,
         pin_root: pin_root.clone(),
     };
@@ -153,6 +157,12 @@ pub async fn start_daemon(cli: Cli) -> anyhow::Result<()> {
         data_plane_config.ipam_ipv4_subnet,
         data_plane_config.ipam_ipv6_subnet,
     );
+
+    // Make sure no endpoint gets an IP that collides with a local route.
+    match network_provisioner.list_routes().await {
+        Ok(routes) => ipam.reserve_local_routes(SARENA_HOST, &routes),
+        Err(err) => warn!(%err, "Unable to retrieve local routes"),
+    }
 
     let daemon = Daemon::new(ipam, endpoint_manager);
 

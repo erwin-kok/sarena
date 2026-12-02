@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use sarena_data_plane::EndpointManager;
 
-use crate::ipam::DefaultIpamService;
+use crate::ipam::service::DefaultIpamService;
 
 #[derive(Clone)]
 pub struct Daemon {

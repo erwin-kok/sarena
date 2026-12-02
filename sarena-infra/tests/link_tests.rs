@@ -1,5 +1,5 @@
 use std::{
-    net::{IpAddr, Ipv4Addr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
     path::Path,
 };
 
@@ -837,6 +837,90 @@ async fn upsert_lookup_and_delete_route_via_nexthop() {
             host.delete_route(&r).await,
             Err(InfraError::RouteNotFound(_))
         ));
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "requires CAP_NET_ADMIN/CAP_SYS_ADMIN and a writable /run/netns"]
+async fn list_routes_returns_main_table_routes_with_their_device() {
+    test_support::with_temp_netns("dpi-rtls-", |ns| async move {
+        let mut network_provisioner = NetlinkNetworkProvisioner;
+        let netns = Netns::open_path(&ns).expect("open temp netns");
+        let name = test_support::unique_name("dpirt8-");
+        let peer_name = test_support::unique_name("dpirt9-");
+        let pair = network_provisioner
+            .create_veth(VethSpec {
+                host_ifname: name.clone(),
+                peer_ifname: peer_name.clone(),
+                host_mac: None,
+                peer_mac: None,
+            })
+            .await
+            .expect("create_veth failed");
+        let (mut host, mut peer) = (pair.host, pair.peer);
+        peer.set_ns(&netns).await.expect("peer set_ns failed");
+        host.set_ns(&netns)
+            .await
+            .expect("link_setns failed for host");
+        // Both ends up, so the link has carrier.
+        peer.set_up().await.expect("peer link_set_up failed");
+        host.set_up().await.expect("link_set_up failed");
+
+        // The addresses make the kernel add the connected (on-link) routes
+        // 10.79.0.0/24 and fd79::/64 to the main table, and local routes to
+        // the local table.
+        let host_ip = Ipv4Addr::new(10, 79, 0, 1);
+        host.add_addr(InterfaceAddress::new(IpAddr::V4(host_ip), 24).unwrap())
+            .await
+            .expect("add IPv4 address failed");
+        let host_ip6: Ipv6Addr = "fd79::1".parse().unwrap();
+        host.add_addr(InterfaceAddress::new(IpAddr::V6(host_ip6), 64).unwrap())
+            .await
+            .expect("add IPv6 address failed");
+
+        // A route via a gateway in the main table, and one in another table.
+        let via_gateway: IpNet = "10.89.0.0/24".parse().unwrap();
+        let mut r = route(via_gateway);
+        r.nexthop = Some(IpAddr::V4(Ipv4Addr::new(10, 79, 0, 2)));
+        host.add_route(&r).await.expect("add_route failed");
+
+        let other_table: IpNet = "10.99.0.0/24".parse().unwrap();
+        let mut r = route(other_table);
+        r.table = Some(100);
+        host.add_route(&r)
+            .await
+            .expect("add_route to table 100 failed");
+
+        // `list_routes` lists the namespace of the calling thread.
+        let routes = netns
+            .run(|_handle| async { NetlinkNetworkProvisioner.list_routes().await })
+            .await
+            .expect("list_routes failed");
+        let find = |prefix: &str| {
+            let prefix: IpNet = prefix.parse().unwrap();
+            routes.iter().find(|route| route.prefix == prefix)
+        };
+
+        let connected = find("10.79.0.0/24").expect("connected IPv4 route missing");
+        assert_eq!(connected.device.as_deref(), Some(name.as_str()));
+        assert_eq!(connected.local, Some(IpAddr::V4(host_ip)));
+        assert_eq!(connected.nexthop, None);
+
+        let gateway = find("10.89.0.0/24").expect("gateway route missing");
+        assert_eq!(gateway.device.as_deref(), Some(name.as_str()));
+        assert_eq!(
+            gateway.nexthop,
+            Some(IpAddr::V4(Ipv4Addr::new(10, 79, 0, 2)))
+        );
+
+        let connected6 = find("fd79::/64").expect("connected IPv6 route missing");
+        assert_eq!(connected6.device.as_deref(), Some(name.as_str()));
+
+        // Only the main table: no route of table 100, no local routes.
+        assert!(find("10.99.0.0/24").is_none());
+        assert!(find("10.79.0.1/32").is_none());
+        assert!(routes.iter().all(|route| route.table == Some(254)));
     })
     .await;
 }
