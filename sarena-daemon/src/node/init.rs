@@ -1,7 +1,13 @@
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::{
+    fs, io,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    path::Path,
+};
 
 use ipnet::{Ipv4Net, Ipv6Net};
-use sarena_infra::NetworkProvisioner;
+use sarena_data_plane::SARENA_HOST;
+use sarena_infra::{AddressScope, Link as _, NetworkProvisioner};
+use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
 use crate::{
@@ -11,6 +17,16 @@ use crate::{
 
 /// Node IPv6 address used when the system has no global IPv6 address.
 pub const DEFAULT_IPV6_HOST_ADDRESS: Ipv6Addr = Ipv6Addr::new(0xfc00, 0, 0, 0, 0, 0, 0x10ca, 1);
+
+/// Contents of `node_config.json` (see [`Config::node_config_path`]): what a
+/// previous run of the daemon configured on this node.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeConfigFile {
+    /// See [`LocalNode::ipv4_router_address`].
+    pub ipv4_router_address: Option<Ipv4Addr>,
+    /// See [`LocalNode::ipv6_router_address`].
+    pub ipv6_router_address: Option<Ipv6Addr>,
+}
 
 impl LocalNode {
     /// Fills in the node's addresses and allocation ranges that aren't set
@@ -27,10 +43,10 @@ impl LocalNode {
     ) -> anyhow::Result<()> {
         if config.enable_ipv4 {
             let global_ipv4 = network_provisioner
-                .first_global_ipv4(device, self.ipv4_internal_address)
+                .first_global_ipv4(device, self.ipv4_router_address)
                 .await?;
 
-            self.ipv4_external_address.get_or_insert(global_ipv4);
+            self.ipv4_address.get_or_insert(global_ipv4);
 
             if self.ipv4_allocation_range.is_none() {
                 // Derive it from the IPv6 range when there is one, so the two
@@ -80,6 +96,99 @@ impl LocalNode {
     }
 }
 
+/// The router addresses of a previous run of the daemon, so they stay the
+/// same across restarts: `(ipv4_router_address, ipv6_router_address)`. Only
+/// the enabled families are restored.
+///
+/// See [`host_router_addresses`] for where they come from.
+pub async fn restore_router_addresses(
+    network_provisioner: &impl NetworkProvisioner,
+    config: &Config,
+) -> (Option<Ipv4Addr>, Option<Ipv6Addr>) {
+    let (ipv4, ipv6) = host_router_addresses(network_provisioner, &config.node_config_path()).await;
+    (
+        ipv4.filter(|_| config.enable_ipv4),
+        ipv6.filter(|_| config.enable_ipv6),
+    )
+}
+
+/// The IPv4 router (gateway) and IPv6 router addresses of a previous run:
+/// from `node_config` when it has either, otherwise derived from the
+/// addresses of [`SARENA_HOST`].
+async fn host_router_addresses(
+    network_provisioner: &impl NetworkProvisioner,
+    node_config: &Path,
+) -> (Option<Ipv4Addr>, Option<Ipv6Addr>) {
+    let (ipv4, ipv6) = router_addresses_from_file(node_config);
+    if ipv4.is_some() || ipv6.is_some() {
+        info!(
+            ipv4 = ?ipv4,
+            ipv6 = ?ipv6,
+            file = %node_config.display(),
+            "restored router address from node_config"
+        );
+        return (ipv4, ipv6);
+    }
+    router_addresses_from_device(network_provisioner, SARENA_HOST).await
+}
+
+/// The router addresses stored in `path`; none when it doesn't exist (yet)
+/// or can't be read. An unspecified address (`0.0.0.0`, `::`) counts as unset.
+fn router_addresses_from_file(path: &Path) -> (Option<Ipv4Addr>, Option<Ipv6Addr>) {
+    let contents = match fs::read(path) {
+        Ok(contents) => contents,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return (None, None),
+        Err(err) => {
+            warn!(%err, file = %path.display(), "unable to read node_config");
+            return (None, None);
+        }
+    };
+    match serde_json::from_slice::<NodeConfigFile>(&contents) {
+        Ok(file) => (
+            file.ipv4_router_address.filter(|ip| !ip.is_unspecified()),
+            file.ipv6_router_address.filter(|ip| !ip.is_unspecified()),
+        ),
+        Err(err) => {
+            warn!(%err, file = %path.display(), "unable to parse node_config");
+            (None, None)
+        }
+    }
+}
+
+/// The router addresses configured on device `ifname`: its last link-scope
+/// IPv4 address and its last IPv6 address that isn't link-scope. None when
+/// the device or its addresses can't be listed.
+async fn router_addresses_from_device(
+    network_provisioner: &impl NetworkProvisioner,
+    ifname: &str,
+) -> (Option<Ipv4Addr>, Option<Ipv6Addr>) {
+    let Ok(link) = network_provisioner.get_link(ifname).await else {
+        return (None, None);
+    };
+    let Ok(addresses) = link.addresses(None).await else {
+        return (None, None);
+    };
+
+    let (mut ipv4, mut ipv6) = (None, None);
+    for scoped in addresses {
+        match scoped.addr.ip {
+            IpAddr::V4(ip) if scoped.scope == AddressScope::LINK => ipv4 = Some(ip),
+            IpAddr::V6(ip) if scoped.scope != AddressScope::LINK => ipv6 = Some(ip),
+            _ => {}
+        }
+    }
+
+    if ipv4.is_some() || ipv6.is_some() {
+        info!(
+            ipv4 = ?ipv4,
+            ipv6 = ?ipv6,
+            device = ifname,
+            "restored router address from device"
+        );
+    }
+    (ipv4, ipv6)
+}
+
 /// `<base>:<ipv4 network address>:0:0/96`, e.g. `f00d::a01:0:0:0/96` for
 /// base `f00d::` and `10.1.0.0/16`.
 fn ipv6_range_from_ipv4_range(base: Ipv6Prefix64, ipv4_range: Ipv4Net) -> Ipv6Net {
@@ -92,8 +201,107 @@ fn ipv6_range_from_ipv4_range(base: Ipv6Prefix64, ipv4_range: Ipv4Net) -> Ipv6Ne
 
 #[cfg(test)]
 mod tests {
+    use sarena_infra::{MockNetworkProvisioner, mock_link::MockLink};
+
     use super::*;
     use crate::config::DEFAULT_IPV6_CLUSTER_ALLOC_CIDR_BASE;
+
+    /// A provisioner with a `sarena_host` that has `addresses` (with scope).
+    fn provisioner_with_host(addresses: &[(&str, AddressScope)]) -> MockNetworkProvisioner {
+        let mut provisioner = MockNetworkProvisioner::default();
+        provisioner.add_link(MockLink {
+            ifname: SARENA_HOST.to_owned(),
+            addr_calls: addresses
+                .iter()
+                .map(|(addr, _)| addr.parse().unwrap())
+                .collect(),
+            addr_scopes: addresses
+                .iter()
+                .map(|(addr, scope)| (addr.split('/').next().unwrap().parse().unwrap(), *scope))
+                .collect(),
+            ..MockLink::default()
+        });
+        provisioner
+    }
+
+    /// A fresh, not yet existing `node_config.json` path for one test.
+    fn node_config_path(test: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("sarena-{test}-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("node_config.json");
+        let _ = fs::remove_file(&path);
+        path
+    }
+
+    #[tokio::test]
+    async fn router_addresses_come_from_node_config_first() {
+        let path = node_config_path("node-config-first");
+        fs::write(
+            &path,
+            r#"{"ipv4_router_address": "10.1.0.1", "ipv6_router_address": "f00d::1"}"#,
+        )
+        .unwrap();
+        let provisioner = provisioner_with_host(&[("10.9.0.1/32", AddressScope::LINK)]);
+
+        let addresses = host_router_addresses(&provisioner, &path).await;
+
+        assert_eq!(
+            addresses,
+            (
+                Some("10.1.0.1".parse().unwrap()),
+                Some("f00d::1".parse().unwrap())
+            )
+        );
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn router_addresses_fall_back_to_the_host_device() {
+        let path = node_config_path("host-device-fallback");
+        let provisioner = provisioner_with_host(&[
+            ("10.9.0.1/32", AddressScope::LINK),
+            ("192.168.1.1/24", AddressScope::UNIVERSE),
+            ("fe80::1/64", AddressScope::LINK),
+            ("f00d::9/128", AddressScope::UNIVERSE),
+        ]);
+
+        let addresses = host_router_addresses(&provisioner, &path).await;
+
+        assert_eq!(
+            addresses,
+            (
+                Some("10.9.0.1".parse().unwrap()),
+                Some("f00d::9".parse().unwrap())
+            )
+        );
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn unparsable_node_config_and_missing_device_give_nothing() {
+        let path = node_config_path("unparsable");
+        fs::write(&path, "not json").unwrap();
+
+        let addresses = host_router_addresses(&MockNetworkProvisioner::default(), &path).await;
+
+        assert_eq!(addresses, (None, None));
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn unspecified_addresses_in_node_config_count_as_unset() {
+        let path = node_config_path("unspecified");
+        fs::write(
+            &path,
+            r#"{"ipv4_router_address": "0.0.0.0", "ipv6_router_address": "f00d::1"}"#,
+        )
+        .unwrap();
+
+        let addresses = router_addresses_from_file(&path);
+
+        assert_eq!(addresses, (None, Some("f00d::1".parse().unwrap())));
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
 
     #[test]
     fn ipv6_range_embeds_the_ipv4_network_address() {

@@ -29,7 +29,7 @@ use crate::{
     daemon::Daemon,
     ipam::service::DefaultIpamService,
     metrics::BootstrapStatistics,
-    node::LocalNode,
+    node::{LocalNode, init::restore_router_addresses},
     shutdown::{DaemonTasks, spawn_signal_handler, wait_for_shutdown},
 };
 
@@ -77,7 +77,7 @@ pub async fn start_daemon(cli: Cli) -> anyhow::Result<()> {
     fs::create_dir_all(&config.runtime_path).with_context(|| {
         format!(
             "failed to create runtime path directory {}",
-            config.runtime_path.display() 
+            config.runtime_path.display()
         )
     })?;
     fs::create_dir_all(&config.statedir_path).with_context(|| {
@@ -105,9 +105,17 @@ pub async fn start_daemon(cli: Cli) -> anyhow::Result<()> {
 
     let mut network_provisioner = NetlinkNetworkProvisioner;
 
+    // Keep the router addresses of a previous run, for a stable datapath
+    // across restarts.
+    let (ipv4_router_address, ipv6_router_address) =
+        restore_router_addresses(&network_provisioner, &config).await;
+
     let mut local_node = LocalNode {
+        ipv4_address: config.ipv4_node_address,
+        ipv4_router_address,
         ipv4_allocation_range: config.ipv4_range,
         ipv6_address: config.ipv6_node_address,
+        ipv6_router_address,
         ipv6_allocation_range: config.ipv6_range,
         ..LocalNode::default()
     };
